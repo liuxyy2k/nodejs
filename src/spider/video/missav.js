@@ -4,7 +4,7 @@
 import { load } from 'cheerio';
 import req from '../../util/req.js';
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0';
+const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/604.1.14 (KHTML, like Gecko)';
 const DEFAULT_SITE = 'https://missav.live';
 const KEY_SITE = '/missavSite';
 const KEY_COOKIE = '/missavCookie';
