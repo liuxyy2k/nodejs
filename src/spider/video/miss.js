@@ -231,7 +231,7 @@ async function detail(inReq) {
     const uuid = match[1];
     streams.push({
       name: `${uuid.slice(0, 4).toUpperCase()} Master`,
-      url: `https://surrit.com/${uuid}/playlist.m3u8`,
+      url: `https://c.surrit.com/${uuid}/playlist.m3u8`,
     });
   }
 
