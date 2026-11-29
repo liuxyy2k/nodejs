@@ -351,7 +351,7 @@ async function detail(inReq) {
 
   if (match?.[1]) {
     const uuid = match[1];
-    const playlistUrl = `https://surrit.com/${uuid}/playlist.m3u8`;
+    const playlistUrl = `https://c.surrit.com/${uuid}/playlist.m3u8`;
     const best = await resolveBestStream(uuid, pageUrl);
     if (best) {
       streams.push({ name: best.name, url: best.url });
