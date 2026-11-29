@@ -1,9 +1,6 @@
 /**
- * MissAV 爬虫 — 从 index.js (hs 控制台 v3.0) 还原
- *
- * 相较 src/spider/video/miss.js 的增强点：
- * 1. detail 拉取 surrit playlist.m3u8，解析 video.m3u8 变体并取最高清晰度
- * 2. 播放地址经 /spider/missav/3/m3u8|seg 代理（跨域 / Referer 透传）
+ * MissAV — 与 workers/index.js 内置 iH 模块一致
+ * 播放由全局 m3u8Gateway（maybeRewritePlay）改写直链，无 spider 本地 /m3u8|/seg
  */
 import { load } from 'cheerio';
 import req from '../../util/req.js';
@@ -12,10 +9,13 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const DEFAULT_SITE = 'https://missav.live';
 const KEY_SITE = '/missavSite';
 const KEY_COOKIE = '/missavCookie';
-const PROXY_BASE = '/spider/miss/3';
-const SURRIT_ORIGIN = 'https://surrit.com/';
+
+const PLAYLIST_CACHE_HIT_MS = 10 * 60 * 1000;
+const PLAYLIST_CACHE_MISS_MS = 60 * 1000;
+const PLAYLIST_CACHE_MAX = 200;
 
 let siteBase = DEFAULT_SITE;
+const playlistCache = new Map();
 
 async function getSite(db) {
   try {
@@ -53,24 +53,167 @@ async function request(url, db, extra = {}) {
   return resp.data;
 }
 
-async function fetchText(url, { referer, maxBytes = 1048576, timeout = 20000, db } = {}) {
-  const headers = { 'User-Agent': UA, 'Accept-Encoding': 'identity' };
-  if (referer) headers.Referer = referer;
-  if (db) {
-    const cookie = await getCookie(db);
-    if (cookie) headers.Cookie = cookie;
+function isHttpUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url.trim());
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
   }
-  const resp = await req.get(url, {
-    headers,
-    timeout,
-    maxContentLength: maxBytes + 1,
-    maxBodyLength: maxBytes + 1,
-    validateStatus: () => true,
-  });
-  const text = typeof resp.data === 'string'
-    ? resp.data
-    : Buffer.from(resp.data ?? '').toString('utf8');
-  return { status: resp.status, text };
+}
+
+function resolveUrl(raw, base) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return new URL(raw.trim(), base).href;
+  } catch {
+    return null;
+  }
+}
+
+const RETRY_DELAYS = [0, 400, 1200];
+
+async function fetchUpstreamText(url, headers = {}, { attempts = 4, timeout = 20000 } = {}) {
+  const h = {
+    'User-Agent': UA,
+    'Accept-Encoding': 'identity',
+    ...headers,
+  };
+  const cookie = headers.Cookie;
+  let lastError = null;
+  const maxTry = Math.min(Math.max(attempts, 1), RETRY_DELAYS.length);
+
+  for (let i = 0; i < maxTry; i++) {
+    if (i > 0 && RETRY_DELAYS[i - 1]) {
+      await new Promise((r) => setTimeout(r, RETRY_DELAYS[i - 1]));
+    }
+    try {
+      const resp = await req.get(url, {
+        headers: h,
+        timeout,
+        maxContentLength: 1024 * 1024 + 1,
+        maxBodyLength: 1024 * 1024 + 1,
+        validateStatus: () => true,
+      });
+      let text = resp.data;
+      if (Buffer.isBuffer(text)) text = text.toString('utf8');
+      else if (typeof text !== 'string') text = String(text ?? '');
+      if (resp.status >= 400 && [403, 429, 502, 503, 504].includes(resp.status) && i < maxTry - 1) {
+        lastError = new Error(`HTTP ${resp.status}`);
+        continue;
+      }
+      return { status: resp.status, text };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error(`upstream fetch failed: ${url}`);
+}
+
+function pickHighestVariant(masterText, baseUrl) {
+  if (!masterText || typeof masterText !== 'string' || !masterText.includes('#EXT-X-STREAM-INF')) {
+    return null;
+  }
+  const lines = masterText.split(/\r?\n/);
+  let best = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const infoMatch = /^#EXT-X-STREAM-INF:(.*)$/i.exec(lines[i].trim());
+    if (!infoMatch) continue;
+
+    let uriLine = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const trimmed = lines[j].trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('#')) break;
+      uriLine = trimmed;
+      break;
+    }
+    if (!uriLine) continue;
+
+    const url = resolveUrl(uriLine, baseUrl);
+    if (!url || !isHttpUrl(url)) continue;
+
+    const resMatch = /RESOLUTION=(\d+)x(\d+)/i.exec(infoMatch[1]);
+    const bwMatch = /(?:AVERAGE-)?BANDWIDTH=(\d+)/i.exec(infoMatch[1]);
+    const width = resMatch ? Number(resMatch[1]) : 0;
+    const height = resMatch ? Number(resMatch[2]) : 0;
+    const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
+
+    if (
+      !best
+      || height > best.height
+      || (height === best.height && width > best.width)
+      || (height === best.height && width === best.width && bandwidth > best.bandwidth)
+    ) {
+      best = { url, width, height, bandwidth };
+    }
+  }
+  return best;
+}
+
+function getCachedPlaylist(url) {
+  const entry = playlistCache.get(url);
+  if (!entry) return undefined;
+  const ttl = entry.value ? PLAYLIST_CACHE_HIT_MS : PLAYLIST_CACHE_MISS_MS;
+  if (Date.now() - entry.at > ttl) {
+    playlistCache.delete(url);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setCachedPlaylist(url, value) {
+  playlistCache.set(url, { value, at: Date.now() });
+  while (playlistCache.size > PLAYLIST_CACHE_MAX) {
+    const first = playlistCache.keys().next().value;
+    if (first === undefined) break;
+    playlistCache.delete(first);
+  }
+}
+
+function pageOrigin(pageUrl) {
+  try {
+    const t = new URL(String(pageUrl));
+    if (t.protocol === 'http:' || t.protocol === 'https:') return t.origin;
+  } catch { /* ignore */ }
+  return siteBase;
+}
+
+async function resolveBestStream(uuid, pageUrl) {
+  const playlistUrl = `https://surrit.com/${uuid}/playlist.m3u8`;
+  const cached = getCachedPlaylist(playlistUrl);
+  if (cached !== undefined) return cached;
+
+  try {
+    const referer = pageOrigin(pageUrl);
+    const resp = await fetchUpstreamText(playlistUrl, { Referer: referer || siteBase }, {
+      attempts: 2,
+      timeout: 6000,
+    });
+    if (resp.status !== 200 && resp.status !== 206) {
+      setCachedPlaylist(playlistUrl, null);
+      return null;
+    }
+    const variant = pickHighestVariant(resp.text, playlistUrl);
+    if (!variant) {
+      setCachedPlaylist(playlistUrl, null);
+      return null;
+    }
+    const name = variant.height
+      ? `${variant.height}p`
+      : variant.bandwidth
+        ? `${Math.round(variant.bandwidth / 1e6)}M`
+        : 'Highest';
+    const result = { url: variant.url, name };
+    setCachedPlaylist(playlistUrl, result);
+    return result;
+  } catch (err) {
+    setCachedPlaylist(playlistUrl, null);
+    console.warn(`[missav] master 拉取失败，回退 master: ${err.message}`);
+    return null;
+  }
 }
 
 function parseList(html) {
@@ -86,77 +229,6 @@ function parseList(html) {
     });
   });
   return list;
-}
-
-function apiOrigin(inReq) {
-  const proto = inReq.headers['x-forwarded-proto'];
-  const scheme = proto
-    ? String(proto).split(',')[0].trim()
-    : (inReq.socket?.encrypted ? 'https' : 'http');
-  return `${scheme}://${inReq.headers.host}`;
-}
-
-function isAllowedHost(url) {
-  let u;
-  try {
-    u = new URL(url);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase();
-  if (host === 'surrit.com' || host.endsWith('.surrit.com')) return true;
-  try {
-    return host === new URL(siteBase).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-}
-
-function resolveReferer(ref) {
-  if (ref) {
-    try {
-      const u = new URL(String(ref));
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        const siteHost = (() => {
-          try { return new URL(siteBase).hostname.toLowerCase(); } catch { return ''; }
-        })();
-        if (siteHost && u.hostname.toLowerCase() === siteHost) return String(ref);
-      }
-    } catch { /* ignore */ }
-  }
-  return siteBase;
-}
-
-function proxyLineUrl(line, baseUrl, origin, referer) {
-  let abs;
-  try {
-    abs = new URL(line, baseUrl).href;
-  } catch {
-    return line;
-  }
-  if (!isAllowedHost(abs)) return line;
-  const kind = /\.m3u8($|[?#])/i.test(abs) ? 'm3u8' : 'seg';
-  return `${origin}${PROXY_BASE}/${kind}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(resolveReferer(referer))}`;
-}
-
-function rewriteM3u8(text, baseUrl, origin, referer) {
-  return String(text).split('\n').map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return line;
-    if (trimmed.startsWith('#')) {
-      if (trimmed.includes('URI="')) {
-        return line.replace(/URI="([^"]+)"/g, (_all, uri) => `URI="${proxyLineUrl(uri, baseUrl, origin, referer)}"`);
-      }
-      return line;
-    }
-    return proxyLineUrl(trimmed, baseUrl, origin, referer);
-  }).join('\n');
-}
-
-function wrapPlayUrl(inReq, url, referer) {
-  const origin = apiOrigin(inReq);
-  return `${origin}${PROXY_BASE}/m3u8?url=${encodeURIComponent(url)}&ref=${encodeURIComponent(referer)}`;
 }
 
 async function init() {
@@ -235,9 +307,9 @@ async function home(inReq) {
 }
 
 async function category(inReq) {
-  let id = inReq.body.id;
+  let id = inReq.body.id ?? inReq.body.tid ?? inReq.body.type_id;
   const filters = inReq.body.filters || {};
-  let page = inReq.body.page || 1;
+  let page = inReq.body.page ?? inReq.body.pg ?? 1;
   if (page === 0) page = 1;
 
   if (filters.actor && filters.actor !== 'all') {
@@ -264,65 +336,28 @@ async function category(inReq) {
 async function detail(inReq) {
   const pageUrl = inReq.body.id;
   const html = await request(pageUrl, inReq.server.db);
-  const $ = load(html);
-  const name = $('meta[property="og:title"]').attr('content') || '';
-  const des  = $('meta[property="og:description"]').attr('content') || '';
-  const pic  = $('meta[property="og:image"]').attr('content') || '';
   const match = html.match(/surrit\.com\\\/(.+?)\\\/seek\\\/_0\.jpg/);
   const streams = [];
 
   if (match?.[1]) {
     const uuid = match[1];
-    const playlistUrl = `${SURRIT_ORIGIN}${uuid}/playlist.m3u8`;
-    let playlistText = '';
-
-    try {
-      const resp = await fetchText(playlistUrl, {
-        referer: pageUrl,
-        maxBytes: 1048576,
-        timeout: 20000,
-        db: inReq.server.db,
-      });
-      if (resp.status === 200 || resp.status === 206) {
-        playlistText = resp.text;
-      } else {
-        console.warn(`[missav] surrit 播放列表响应 HTTP ${resp.status}`);
-      }
-    } catch (err) {
-      console.warn(`[missav] 拉取播放列表失败: ${err.message}`);
-    }
-
-    const variants = playlistText
-      .split('\n')
-      .filter((line) => line.includes('/video.m3u8'))
-      .map((line) => {
-        const name = line.replace('/video.m3u8', '');
-        const m = name.match(/(\d+)p|(\d+)x(\d+)/);
-        const resolution = m ? parseInt(m[1] || m[3], 10) : 0;
-        return {
-          name,
-          resolution,
-          url: `${SURRIT_ORIGIN}${uuid}/${line}`,
-        };
-      })
-      .filter((v) => v.resolution > 0)
-      .sort((a, b) => b.resolution - a.resolution);
-
-    if (variants.length > 0) {
-      const best = variants[0];
+    const playlistUrl = `https://surrit.com/${uuid}/playlist.m3u8`;
+    const best = await resolveBestStream(uuid, pageUrl);
+    if (best) {
+      streams.push({ name: best.name, url: best.url });
+    } else {
       streams.push({
-        name: best.name,
-        url: wrapPlayUrl(inReq, best.url, pageUrl),
+        name: `${uuid.slice(0, 4).toUpperCase()} Master`,
+        url: playlistUrl,
       });
     }
   }
 
   return {
     list: [{
-      vod_id: pageUrl,  
-      vod_name: name,
-      vod_pic: pic,
-      vod_content: des,
+      vod_id: pageUrl,
+      vod_name: '',
+      vod_pic: '',
       vod_play_from: 'MissAV',
       vod_play_url: streams.map((s) => `${s.name}$${s.url}`).join('#'),
     }],
@@ -340,7 +375,7 @@ async function play(inReq) {
 }
 
 async function search(inReq) {
-  let page = inReq.body.page || 1;
+  let page = inReq.body.page ?? inReq.body.pg ?? 1;
   if (page === 0) page = 1;
 
   const wd = encodeURIComponent(inReq.body.wd);
@@ -353,88 +388,10 @@ async function search(inReq) {
   };
 }
 
-async function proxyM3u8(inReq, reply) {
-  const url = inReq.query?.url;
-  const referer = resolveReferer(inReq.headers.referer || inReq.query?.ref);
-  if (!url || !isAllowedHost(String(url))) {
-    return reply.code(403).send('forbidden: upstream host not allowed');
-  }
-
-  let upstream;
-  try {
-    upstream = await fetchText(String(url), {
-      referer,
-      maxBytes: 2 * 1024 * 1024,
-      db: inReq.server.db,
-    });
-  } catch (err) {
-    return reply.code(502).send(`upstream fetch failed: ${err.message}`);
-  }
-
-  if (upstream.status !== 200 && upstream.status !== 206) {
-    return reply.code(upstream.status).send(`upstream http ${upstream.status}`);
-  }
-
-  const origin = apiOrigin(inReq);
-  const body = rewriteM3u8(upstream.text, String(url), origin, referer);
-  return reply
-    .header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
-    .header('Access-Control-Allow-Origin', '*')
-    .header('Cache-Control', 'no-store')
-    .send(body);
-}
-
-async function proxySeg(inReq, reply) {
-  const url = inReq.query?.url;
-  const referer = resolveReferer(inReq.headers.referer || inReq.query?.ref);
-  if (!url || !isAllowedHost(String(url))) {
-    return reply.code(403).send('forbidden: upstream host not allowed');
-  }
-
-  const headers = { 'User-Agent': UA, Referer: referer, 'Accept-Encoding': 'identity' };
-  const cookie = await getCookie(inReq.server.db);
-  if (cookie) headers.Cookie = cookie;
-  if (inReq.headers.range) headers.Range = String(inReq.headers.range);
-  if (inReq.headers['if-range']) headers['If-Range'] = String(inReq.headers['if-range']);
-
-  let upstream;
-  try {
-    upstream = await req.get(String(url), {
-      headers,
-      responseType: 'stream',
-      timeout: 20000,
-      validateStatus: () => true,
-    });
-  } catch (err) {
-    return reply.code(502).send(`upstream fetch failed: ${err.message}`);
-  }
-
-  reply.code(upstream.status);
-  for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
-    if (upstream.headers[key] !== undefined) reply.header(key, upstream.headers[key]);
-  }
-  reply.header('Access-Control-Allow-Origin', '*');
-
-  const close = () => {
-    try { upstream.data.destroy(); } catch { /* ignore */ }
-  };
-  inReq.raw.once('aborted', close);
-  reply.raw.once('close', close);
-
-  try {
-    await reply.send(upstream.data);
-  } catch {
-    close();
-    if (!reply.sent) {
-      try { reply.code(502).send('upstream stream error'); } catch { /* ignore */ }
-    }
-  }
-}
-
 export default {
   meta: {
-    key: 'miss',
-    name: '🌸Miss·AV',
+    key: 'missav',
+    name: 'MissAV',
     type: 3,
   },
   api: async (fastify) => {
@@ -444,7 +401,5 @@ export default {
     fastify.post('/detail', detail);
     fastify.post('/play', play);
     fastify.post('/search', search);
-    fastify.get('/m3u8', proxyM3u8);
-    fastify.get('/seg', proxySeg);
   },
 };
