@@ -6,7 +6,10 @@ const site = 'https://xeden.net';
 
 const PAGE_SIZE = 24;
 
-/** 代理路由前缀，播放地址形如 http://<lazyman>/xeden/s.m3u8?u=...&p=... */
+/**
+ * 插件挂在 /spider/xeden/3 下，路由是 /xeden/s.<ext>。
+ * 播放地址必须带上这个前缀，形如 http://<host>/spider/xeden/3/xeden/s.m3u8?u=...&p=...
+ */
 const PROXY_PREFIX = '/xeden/s';
 const PLAYER_HEADERS = {
     'User-Agent': UA,
@@ -20,22 +23,23 @@ const b64e = (s) => Buffer.from(String(s), 'utf8').toString('base64url');
 const b64d = (s) => Buffer.from(String(s), 'base64url').toString('utf8');
 
 function proxyBase(req) {
-    let host = req?.headers?.host || '';
+    const prefix = String(req?.server?.prefix || '/spider/xeden/3').replace(/\/+$/, '');
+    let host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
     const addr = (() => {
         try {
             const inst = req?.server?.server || req?.server;
             const a = inst?.address?.();
-            return a && typeof a === 'object' ? a.port : 0;
+            return a && typeof a === 'object' ? a : null;
         } catch {
-            return 0;
+            return null;
         }
     })();
-    const port = req?.socket?.localPort || addr || 0;
+    const port = req?.socket?.localPort || addr?.port || 0;
     if (!host) host = port ? `127.0.0.1:${port}` : '127.0.0.1:9978';
     // 反向代理可能不带端口，补上真正监听的端口（80/443 保持原样）
     if (port && port !== 80 && port !== 443 && !host.includes(':')) host = `${host}:${port}`;
-    const proto = req?.headers?.['x-forwarded-proto'] || 'http';
-    return `${proto}://${host}`;
+    const proto = String(req?.headers?.['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
+    return `${proto}://${host}${prefix}`;
 }
 
 function absUrl(p) {
@@ -176,13 +180,17 @@ async function resolveHlsCached(embedUrl, slug) {
 }
 
 /* ---------- 代理：上游流请求 ---------- */
-function upstreamHeaders(target) {
+function upstreamHeaders(target, pageUrl) {
     const isHelvid = /helvid\.com/i.test(target);
+    const page = /^https?:\/\//i.test(pageUrl || '') ? pageUrl : '';
+    let referer = `${site}/`;
+    if (isHelvid) referer = 'https://upload18.to/';
+    else if (page) referer = page;
     return {
         'User-Agent': UA,
         Accept: '*/*',
         'Accept-Language': 'en-US,en;q=0.9',
-        Referer: isHelvid ? 'https://upload18.to/' : `${site}/`,
+        Referer: referer,
         ...(isHelvid
             ? {
                 Origin: 'https://helvid.com',
@@ -219,8 +227,8 @@ async function upstreamGet(url, headers, timeoutMs = 25000) {
     return { status: r.status, type: String(r.headers['content-type'] || ''), buf: Buffer.from(r.data) };
 }
 
-async function fetchUpstream(target) {
-    return upstreamGet(target, upstreamHeaders(target), 25000);
+async function fetchUpstream(target, pageUrl) {
+    return upstreamGet(target, upstreamHeaders(target, pageUrl), 25000);
 }
 
 /** ffmpeg 按 URL 后缀挑 demuxer，代理链接要带扩展名 */
@@ -239,11 +247,33 @@ function suffixOf(u) {
     return 'ts';
 }
 
-function rewritePlaylist(text, base, pageUrl) {
-    const pe = b64e(pageUrl || '');
-    return text
+function proxyOf(raw, playlistUrl, base, pageUrl) {
+    let abs;
+    try {
+        abs = new URL(String(raw || '').trim(), playlistUrl).href;
+    } catch {
+        return raw;
+    }
+    if (!/^https?:\/\//i.test(abs)) return raw;
+    return `${base}${PROXY_PREFIX}.${suffixOf(abs)}?u=${b64e(abs)}&p=${b64e(pageUrl || '')}`;
+}
+
+/** 绝对地址和相对分片都改回本插件代理；密钥 / MAP 的 URI 一并改写 */
+function rewritePlaylist(text, playlistUrl, base, pageUrl) {
+    return String(text || '')
         .split('\n')
-        .map((line) => line.replace(/https?:\/\/[^\s"',]+/g, (u) => `${base}${PROXY_PREFIX}.${suffixOf(u)}?u=${b64e(u)}&p=${pe}`))
+        .map((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return line;
+            if (trimmed.startsWith('#')) {
+                if (!trimmed.includes('URI="')) return line;
+                return line.replace(/URI="([^"]*)"/g, (whole, uri) => {
+                    if (!uri || uri.startsWith('data:')) return whole;
+                    return `URI="${proxyOf(uri, playlistUrl, base, pageUrl)}"`;
+                });
+            }
+            return proxyOf(trimmed, playlistUrl, base, pageUrl);
+        })
         .join('\n');
 }
 
@@ -267,27 +297,32 @@ async function refreshUpstream(target, pageUrl) {
 
     let master;
     try {
-        master = (await fetchUpstream(cfg.m3u8)).buf.toString('utf8');
+        master = (await fetchUpstream(cfg.m3u8, pageUrl)).buf.toString('utf8');
     } catch {
         return '';
     }
-    const subs = master.split('\n').filter((l) => l && !l.startsWith('#'))
-        .map((l) => (l.match(/https?:\/\/[^\s"',]+/) || [])[0])
-        .filter(Boolean)
+    const subs = master.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'))
+        .map((l) => {
+            const raw = (l.match(/https?:\/\/[^\s"',]+/) || [])[0] || l.trim();
+            try { return new URL(raw, cfg.m3u8).href; } catch { return ''; }
+        })
+        .filter((u) => /^https?:\/\//i.test(u))
         .slice(0, 8);
 
     for (const sub of subs) {
         let text;
         try {
-            text = (await fetchUpstream(sub)).buf.toString('utf8');
+            text = (await fetchUpstream(sub, pageUrl)).buf.toString('utf8');
         } catch {
             continue;
         }
         for (const line of text.split('\n')) {
-            const m = line.match(/https?:\/\/[^\s"',]+/);
-            if (!m) continue;
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            const raw = (trimmed.match(/https?:\/\/[^\s"',]+/) || [])[0] || trimmed;
             try {
-                if (new URL(m[0]).pathname === want) return m[0];
+                const abs = new URL(raw, sub).href;
+                if (new URL(abs).pathname === want) return abs;
             } catch {
                 /* 跳过坏行 */
             }
@@ -309,9 +344,10 @@ async function proxyStream(req, reply) {
     }
     if (!/^https?:\/\//i.test(target)) return reply.code(400).send('bad target');
 
+    let playlistUrl = target;
     let upstream;
     try {
-        upstream = await fetchUpstream(target);
+        upstream = await fetchUpstream(target, page);
     } catch (e) {
         return reply.code(502).send(`upstream error: ${e.message}`);
     }
@@ -320,7 +356,8 @@ async function proxyStream(req, reply) {
         const fresh = await refreshUpstream(target, page).catch(() => '');
         if (fresh) {
             try {
-                upstream = await fetchUpstream(fresh);
+                upstream = await fetchUpstream(fresh, page);
+                playlistUrl = fresh;
             } catch {
                 /* 保留第一次的结果 */
             }
@@ -329,7 +366,7 @@ async function proxyStream(req, reply) {
 
     const text = upstream.buf.toString('utf8');
     if (/mpegurl/i.test(upstream.type) || text.startsWith('#EXTM3U')) {
-        const body = rewritePlaylist(text, proxyBase(req), page);
+        const body = rewritePlaylist(text, playlistUrl, proxyBase(req), page);
         return reply
             .code(200)
             .header('Content-Type', 'application/vnd.apple.mpegurl')
