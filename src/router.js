@@ -364,6 +364,7 @@ import seeav from "./spider/video/seeav.js";
 import javshujin from "./spider/video/javshujin.js";
 import aczei from "./spider/video/aczei.js";
 import avmates from "./spider/video/avmates.js";
+import ksou from "./spider/video/ksou.js";
 import liveSource from "./spider/video/liveSource.js";
 import mogg from "./spider/video/mogg.js";
 import leijing from "./spider/video/leijing.js";
@@ -412,6 +413,7 @@ export const getSpiders = async (server) => {
         wanwu, luanlunba, maomi66, gckgg, vVideos, xqxq, x887717, xyjc, aqx, uumb, uua, x3av, xcpd, ayyc, zsrenqi, bmm3, zcxh, dys18, uuzhibo, qiezi, madouai, rdd22,
         awxVideo, r3e2o, xx01, xx9, badNew, po85, quanse, motv, bzsp005, oneapi, papashipin, bh5873, yiguoduan, baokuanpk, adtv, mrcx, shunvh, gg51, yunvxinjing,
         ncxxx, jkly, huadu, ssp, isese, lyt, jptt, av591, hscka, yasetube, mitaoshipin, mitaoyuan, mitaofc2, mtw, jamtt, vilivili, mogu, xhy, xz51, hgyng, chihan, baduyingyuan, porny18, updvd, aczei,
+        ksou,
         // ── APP ──
         tt, suiruixhs,
         // ── 音频 ──
