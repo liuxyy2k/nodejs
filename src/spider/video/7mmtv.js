@@ -726,7 +726,7 @@ async function probeEmbedViable(embed, referer) {
     const html = await fetchText(embed, referer, 12000);
     if (html) {
       const links = extractEmbedLinks(unpackPacker(html) || html);
-      viable = !!links.hls4;
+      viable = Object.keys(links).length ? !!(links.hls4 || links.hls3 || links.hls2 || links.hls1) : true;
       tierCache.set(embed, viable);
       if (tierCache.size > 300) tierCache.clear();
     }
@@ -744,7 +744,7 @@ async function probeLineAlive(embed, referer) {
   try {
     if (typeof fetch !== 'function') return 'unknown';
     const wurl = `${MMTV_WORKER}/v?u=${encodeURIComponent(embed)}&r=${encodeURIComponent(referer)}`;
-    let txt = await fetchText(wurl, referer, 30000);
+    let txt = await fetchText(wurl, referer, 8000);
     if (!txt || !txt.includes('#EXTM3U')) return 'unknown';
     let seg = '';
     for (let hop = 0; hop < 2 && !seg; hop++) {
@@ -958,6 +958,44 @@ async function detail(reqIn) {
   return { list: [vod] };
 }
 
+// W 线设备直解：解包 hls3/hls2/hls4 -> master（Referer+Origin）-> 最高档变体
+async function resolveWDirect(embed, referer) {
+  try {
+    const origin = (() => { try { return new URL(embed).origin; } catch (e) { return ''; } })();
+    const hdrs = { 'User-Agent': UA, 'Referer': embed, 'Origin': origin };
+    const html = await fetchText(embed, referer, 15000);
+    if (!html) return null;
+    const links = extractEmbedLinks(unpackPacker(html) || html);
+    for (const key of ['hls3', 'hls2', 'hls4']) {
+      const raw = links[key];
+      if (!raw) continue;
+      let mu = '';
+      try { mu = new URL(String(raw).replace(/\\\//g, '/'), embed).href; } catch (e) { continue; }
+      const pl = await fetchText(mu, embed, 10000);
+      if (pl && pl.includes('#EXTM3U')) {
+        const lines = pl.split('\n');
+        let best = '', bestH = -1;
+        for (let i = 0; i < lines.length; i++) {
+          const mm = lines[i].match(/#EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)/);
+          if (!mm) continue;
+          const uri = (lines[i + 1] || '').trim();
+          if (!uri) continue;
+          const h = parseInt(mm[1], 10) || 0;
+          let abs = uri;
+          try { abs = new URL(uri, mu).href; } catch (e) { /* keep */ }
+          if (h > bestH) { bestH = h; best = abs; }
+        }
+        return { parse: 0, url: best || mu, header: hdrs };
+      }
+    }
+    const any = links.hls3 || links.hls2 || links.hls4;
+    if (any) {
+      try { return { parse: 0, url: new URL(String(any).replace(/\\\//g, '/'), embed).href, header: hdrs }; } catch (e) { /* fall */ }
+    }
+  } catch (e) { /* 落到中转 */ }
+  return null;
+}
+
 async function play(reqIn) {
   const body = reqIn?.body || {};
   const flag = t(body.flag);
@@ -967,12 +1005,47 @@ async function play(reqIn) {
   const embed = encEmbed ? decodeURIComponent(encEmbed) : '';
   const from = encFrom ? decodeURIComponent(encFrom) : REFERER;
   if (kind === 'W' && embed) {
+    // 设备直解优先（mmtv-vidhide Worker 全链对现行 CDN 已失效，只作中转兜底）
+    const direct = await resolveWDirect(embed, from);
+    if (direct) return subAttach(direct, subsP);
     const wurl = `${MMTV_WORKER}/v?u=${encodeURIComponent(embed)}&r=${encodeURIComponent(from)}`;
     return subAttach({ parse: 0, url: wurl, header: { 'User-Agent': UA, 'Referer': from } }, subsP);
   }
   if (embed) {
-    // DO (DoodStream Turnstile 门禁) / SP (站方 play.php): 无可验证的
-    // 直取链, 交 WebView 嗅探作最后兜底
+    // SP: play.php 内含直链 m3u8（带 size 档位），现取现解
+    if (/play\.php/.test(embed)) {
+      try {
+        const spHtml = await fetchText(embed, from, 15000);
+        const srcs = [];
+        const sre = /\{\s*src:\s*'([^']+\.m3u8[^']*)'[^}]*?size:\s*(\d+)/g;
+        let sm2;
+        while ((sm2 = sre.exec(spHtml || ''))) srcs.push({ url: sm2[1].replace(/\\\//g, '/'), h: parseInt(sm2[2], 10) });
+        if (srcs.length) {
+          srcs.sort((a, b) => b.h - a.h);
+          const hi = srcs.filter(x => x.h >= 720);
+          const pick = (hi.length ? hi : srcs)[0];
+          return subAttach({ parse: 0, url: pick.url, header: { 'User-Agent': UA, 'Referer': embed } }, subsP);
+        }
+      } catch (e) { /* 落回嗅探 */ }
+    }
+    // DO: DoodStream pass_md5 现解
+    if (/dood|playmogo|d000d|d0000/i.test(embed)) {
+      try {
+        const eh = await fetchText(embed, from, 15000);
+        const pm = String(eh || '').match(/\/pass_md5\/([^\s"'\\]+)/);
+        if (pm) {
+          const origin = embed.replace(/^(https?:\/\/[^/]+).*/, '$1');
+          const base = await fetchText(origin + '/pass_md5/' + pm[1], embed, 15000);
+          if (base && /^https?:\/\//.test(base.trim())) {
+            const tokPart = pm[1].split('/').pop();
+            const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+            let rnd = '';
+            for (let ri = 0; ri < 10; ri++) rnd += chars.charAt(Math.floor(Math.random() * chars.length));
+            return subAttach({ parse: 0, url: base.trim() + rnd + '?token=' + tokPart + '&expiry=' + Date.now(), header: { 'User-Agent': UA, 'Referer': embed } }, subsP);
+          }
+        }
+      } catch (e) { /* 落回嗅探 */ }
+    }
     return subAttach({ parse: 1, jx: 0, url: embed, header: { 'User-Agent': UA, 'Referer': from } }, subsP);
   }
   return subAttach({ parse: 1, jx: 0, url: from, header: { 'User-Agent': UA, 'Referer': REFERER } }, subsP);
@@ -1465,5 +1538,5 @@ export default {
       fastify.post('/detail', detail);
       fastify.post('/play', play);
       fastify.post('/search', search);
-    }
+    },
 }

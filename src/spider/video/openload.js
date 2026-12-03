@@ -397,20 +397,18 @@ async function resolveHg(embed) {
     // hls2 为签名 master（VM 裸取 200），首选；hls4 相对路径且 VM 403，放最后。
     // 2026-11-17 修：解出的 master 须先探活（master + variant 全链），死链直接判 DEAD，
     // 不把死地址交给播放器（op-1042218 HG 线 master 超时/504，播放器转圈后“加载视频失败”）。
-    if (hls2) {
-      if (await probeHlsChain(hls2, embed)) return hls2;
-      return 'DEAD';
-    }
-    if (hls3) {
-      if (await probeHlsChain(hls3, embed)) return hls3;
-      return 'DEAD';
-    }
+    const cands = [];
+    if (hls3) cands.push(hls3);
+    if (hls2 && hls2 !== hls3) cands.push(hls2);
     if (hls4) {
-      let u = hls4;
-      try { u = new URL(hls4, embed).toString(); } catch (e) {}
-      if (await probeHlsChain(u, embed)) return u;
-      return 'DEAD';
+      let u4 = hls4;
+      try { u4 = new URL(hls4, embed).toString(); } catch (e) {}
+      cands.push(u4);
     }
+    for (const c of cands) {
+      if (await probeHlsChain(c, embed)) return c;
+    }
+    if (cands.length) return 'DEAD';
   }
   return '';
 }
