@@ -291,7 +291,6 @@ import aiduanju from "./spider/video/aiduanju.js";
 import youziduanju from "./spider/video/youziduanju.js";
 import javmine from "./spider/video/javmine.js";
 import javmix from "./spider/video/javmix.js";
-import javverse from "./spider/video/javverse.js";
 import javdone from "./spider/video/javdone.js";
 import javdoneNew from "./spider/video/javdoneNew.js";
 import omgjav from "./spider/video/omgjav.js";
@@ -386,26 +385,25 @@ import CMSFactory from "./spider/video/cms.js";
 
 export const getSpiders = async (server) => {
     const spiders = [
-        // ── 系统 / 工具 ──
-        baseset, push,
-        // ── 正规影视 ──
+        // ── 影视 ──
         douban, vqq, gz360, hudieyingyuan, leijing, panta, wogg, zhizhen, nsp, fengye, duboku, a123tv, wwgz, jianpian, duoduo, mogg, hanxiaoquan, yingtan, hudie, effedup, jhpt0, 
         // ── 短剧 ──
         aiduanju, youziduanju, qingju, chengguo, duanju51, blue51, duanju57, huangguo, hunagguojuchang, huangguomj, hgdju, xiangjiaoai, maoduanju, lizhi, yydj, huangdou, jinguo, yeguodj, kbduanju, mdcmai, crdj91,
         // ── 直播 ──
         liveSource, dy, dszby, bilibili, livescj, xmlive, pandaLive, chatur, stripol, sinparty, myfreecams, cms4, xnxxLive, oxax, vlives, sbjh, 
         // ── JAV / 日系 AV ──
-        miss, missav, thisavfull, dsys, sevenmmtv, javverse, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javdoneNew, javlus, javguru, javsiri, jur18, javneon, javmobile, javideo, javhdtoday, javhdporn, twenty4Jav, av01, av01media, ziziflix, sextb, d26cc, omgjav, javmine, javmix, javtsunami, getav, airav, javquick, juicyav, jable, jableNew, supjav, supjavblog, supjavold, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
-        fcjav, javleak, javsaga, javmit, javtiful, avjoy, av321, javsb, memojav, popjav, javdirect, missav02, missavt, jav,
+        miss, missav, thisavfull, dsys, sevenmmtv, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javdoneNew, 
+        javlus, javguru, javsiri, jur18, javneon, javmobile, javideo, javhdtoday, javhdporn, twenty4Jav, av01, av01media, ziziflix, sextb, d26cc, omgjav, javmine, javmix, javtsunami, getav, 
+        airav, javquick, juicyav, jable, jableNew, supjav, supjavblog, supjavold, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
+        fcjav, javleak, javsaga, javmit, javtiful, avjoy, av321, javsb, memojav, popjav, javdirect, missav02, missavt, jav, baoporn, auditporn, ipornbase, t66yy, cableav, pronlulu,
         javdino, javgogogo, javhd, javhdicu, jav36, jav91wm, javday, manko, javmenu, javxx, javbunny, javfree, javfreest, goodav, ndmt, tinyav,
-        dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv,
-        vlxxsex, x3china, hohoj, movie, luoli, j18Tv, theporn, owoav, masexTv,
+        dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv, javgg, hornjav, mythav, 
+        vlxxsex, x3china, hohoj, movie, luoli, j18Tv, theporn, owoav, masexTv, ppporn, dnaav, xm, march, lxtv5, huoporn, rou233, fangsung, ero, tojav, 
         youavhub, paradisehill, avporn, dottaia, av3698, avgood, hayav, boxav, kissjav,
-        baoporn, auditporn, ipornbase, t66yy, cableav, pronlulu,
-        ppporn, dnaav, xm, march, lxtv5, huoporn, rou233, fangsung, ero, tojav, javgg, hornjav, mythav, pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates,
+        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates,
         // ── 吃瓜 / 爆料 ──
-        cg51, xigua51, cg57, aw51, bl51, hl51, sp51, ds51, cg91, cg911, dsj911, cg007, chig17, xzcg, cgw, baogua, hlcg, porncgw, bgcg, dycg, cg1024, cg84, baoliao, mdgw, mrds, mrdld, mdbdy,  
-        jrkl, hl, hlbdy, hl17, hl18, hl818, cgbk, kb911, ds91, kdw91, hjsqn, bagua, hguaw,
+        cg51, xigua51, cg57, aw51, bl51, hl51, sp51, ds51, cg91, cg911, dsj911, cg007, chig17, xzcg, cgw, baogua, hlcg, porncgw, bgcg, dycg, cg1024, cg84, baoliao, mdgw, mrds, 
+        mrdld, mdbdy, jrkl, hl, hlbdy, hl17, hl18, hl818, cgbk, kb911, ds91, kdw91, hjsqn, bagua, hguaw,
          // ── 91 系列 ──
         spx91, video91, sp91, sp91com, pron91, porna91, pinse, rb91, nine1tanhua, av123dsp, theporny, xiaohuangniao, pornxx91, nine1hub, ninesp,
         // ── 国产 / 中文 ──
@@ -421,8 +419,9 @@ export const getSpiders = async (server) => {
         // ── 动漫 / Hentai ──
         hanime, hanime1, hanime2, hdm18, hstream, animei, ai, hentaiasmr, sefun,
         // ── 欧美 / 国际 ──
-        beeg, pornhub, tube, ppphub, xvideos, xhams, redgif, kore, kbjfan, fullhd, 
-        pmvhaven, naughtymachinima, porncloud, xxxFollow, 
+        beeg, pornhub, tube, ppphub, xvideos, xhams, redgif, kore, kbjfan, fullhd, pmvhaven, naughtymachinima, porncloud, xxxFollow,
+         // ── 系统 / 工具 ──
+         baseset, push
     ];
     const t4Data = await getT4(server)
     t4Data.forEach(item => {
