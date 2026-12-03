@@ -126,21 +126,22 @@ const b64e = (s) => Buffer.from(String(s), 'utf8').toString('base64url');
 const b64d = (s) => Buffer.from(String(s), 'base64url').toString('utf8');
 
 function proxyBase(req) {
-    let host = req?.headers?.host || '';
+    const prefix = String(req?.server?.prefix || '/spider/ksou28g/3').replace(/\/+$/, '');
+    let host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
     const addr = (() => {
         try {
             const inst = req?.server?.server || req?.server;
             const a = inst?.address?.();
-            return a && typeof a === 'object' ? a.port : 0;
+            return a && typeof a === 'object' ? a : null;
         } catch {
-            return 0;
+            return null;
         }
     })();
-    const port = req?.socket?.localPort || addr || 0;
+    const port = req?.socket?.localPort || addr?.port || 0;
     if (!host) host = port ? `127.0.0.1:${port}` : '127.0.0.1:9978';
     if (port && port !== 80 && port !== 443 && !host.includes(':')) host = `${host}:${port}`;
-    const proto = req?.headers?.['x-forwarded-proto'] || 'http';
-    return `${proto}://${host}`;
+    const proto = String(req?.headers?.['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
+    return `${proto}://${host}${prefix}`;
 }
 
 const keyStore = new Map();
@@ -154,21 +155,48 @@ function storeKey(buf) {
 
 /** 子播放列表也走本地，保证里面的 data: 密钥同样能被换掉 */
 function shouldProxy(u) {
+    if (u.includes(HLS_PATH) || u.includes(`${KEY_PATH}/`)) return false;
     if (/\.m3u8(\?|$)/i.test(u)) return true;
     if (/\/m3u8\//i.test(u) && !/\.ts(\?|$)/i.test(u)) return true;
     return false;
 }
 
-function rewriteHls(text, base) {
-    return text.split('\n').map((line) => {
+function absOf(raw, playlistUrl) {
+    try {
+        return new URL(String(raw || '').trim(), playlistUrl).href;
+    } catch {
+        return String(raw || '').trim();
+    }
+}
+
+function playlistProxy(abs, base) {
+    return `${base}${HLS_PATH}?u=${b64e(abs)}`;
+}
+
+/**
+ * data: 密钥换成 /ksou/key；子列表（含相对路径）继续走 /ksou/hls.m3u8。
+ * 分片保持 CDN 绝对地址，播放器直接拉。
+ */
+function rewriteHls(text, playlistUrl, base) {
+    return String(text || '').split('\n').map((line) => {
         let out = line.replace(
             /URI="data:([^";]*);base64,([A-Za-z0-9+/=]+)"/g,
             (_m, _mime, b64) => `URI="${base}${KEY_PATH}/${storeKey(Buffer.from(b64, 'base64'))}"`,
         );
+        out = out.replace(/URI="([^"]+)"/g, (whole, uri) => {
+            if (!uri || uri.startsWith('data:') || uri.startsWith(base)) return whole;
+            const abs = absOf(uri, playlistUrl);
+            if (!/^https?:\/\//i.test(abs)) return whole;
+            return `URI="${shouldProxy(abs) ? playlistProxy(abs, base) : abs}"`;
+        });
         if (out.includes('http')) {
-            out = out.replace(/https?:\/\/[^\s"',]+/g, (u) => (shouldProxy(u) ? `${base}${HLS_PATH}?u=${b64e(u)}` : u));
+            out = out.replace(/https?:\/\/[^\s"',]+/g, (u) => (shouldProxy(u) ? playlistProxy(u, base) : u));
         }
-        return out;
+        const trimmed = out.trim();
+        if (!trimmed || trimmed.startsWith('#')) return out;
+        const abs = absOf(trimmed, playlistUrl);
+        if (!/^https?:\/\//i.test(abs)) return out;
+        return shouldProxy(abs) ? playlistProxy(abs, base) : abs;
     }).join('\n');
 }
 
@@ -191,7 +219,7 @@ async function hlsProxy(req, reply) {
         return reply.code(502).send(`upstream error: ${e.message}`);
     }
 
-    const body = rewriteHls(text, proxyBase(req));
+    const body = rewriteHls(text, target, proxyBase(req));
     return reply
         .code(200)
         .header('Content-Type', 'application/vnd.apple.mpegurl')
