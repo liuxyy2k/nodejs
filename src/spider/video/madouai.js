@@ -21,6 +21,8 @@ const KEY = 'py_madouai';
 const NAME = '💋麻豆AI';
 const HOST = 'https://madouai.xyz';
 const HOST2 = 'https://2048ai.xyz';
+const API = 'https://mdaiapi.2346dv1m.work';
+const IMG_RELAY = 'https://sese-worker.li768435813.workers.dev/img?u=';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 // 分类: 最近更新(无 categoryId, 默认最新在前) + 23 个视频子分类 (GET /api/v1/categories?type=video 实测)
@@ -68,7 +70,7 @@ function t(v) {
 
 /** JSON 取数: 先 req, 失败换备用域, 再失败走 fetch 兜底 (App 内无全局 fetch, 用 typeof 守卫) */
 async function apiGet(path) {
-  const hosts = [HOST, HOST2];
+  const hosts = [API, HOST, HOST2];
   for (const h of hosts) {
     try {
       const { data } = await req.get(h + path, { headers: headers(), timeout: 20000 });
@@ -98,7 +100,10 @@ async function apiGet(path) {
 function coverUrl(u) {
   u = t(u);
   if (!u) return '';
-  if (/^https?:\/\//i.test(u)) return u;
+  if (/^https?:\/\//i.test(u)) {
+    if (/ymkizv84\.work/i.test(u)) return IMG_RELAY + encodeURIComponent(u);
+    return u;
+  }
   let url;
   if (u.indexOf('/api/v1/image/proxy') === 0) url = HOST + u;
   else if (u.charAt(0) === '/') url = HOST + '/api/v1/image/proxy?path=' + encodeURIComponent(u.slice(1));
@@ -120,10 +125,11 @@ function isPlayable(videoUrl) {
 function playUrl(videoUrl) {
   videoUrl = t(videoUrl);
   if (!videoUrl) return '';
-  if (/^https?:\/\//i.test(videoUrl)) return videoUrl;
   if (/\.m3u8(\?|$)/i.test(videoUrl)) {
-    return HOST + '/api/v1/m3u8/proxy?path=' + encodeURIComponent(videoUrl);
+    const p = videoUrl.replace(/^https?:\/\/[^/]+\//i, '');
+    return API + '/api/v1/m3u8/proxy?path=' + encodeURIComponent(p);
   }
+  if (/^https?:\/\//i.test(videoUrl)) return videoUrl;
   if (videoUrl.charAt(0) === '/') return HOST + videoUrl;
   return HOST + '/' + videoUrl;
 }

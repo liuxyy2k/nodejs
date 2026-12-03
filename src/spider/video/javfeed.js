@@ -179,6 +179,16 @@ function subMatchOf(url, ctx) {
 }
 function subLangOf(name, langs) {
   const s = (String(name || '') + ' ' + String(langs || '')).toLowerCase();
+  // 尾码优先 (2026-11-07)：SubtitleCat 文件形如 "<标题>-<语码>.srt"，尾码才是文件实际语言；标题里的"简体中文"是原字幕名，不能覆盖尾码。
+  const tail = String(name || '').match(/[-_.]([a-z]{2,3})\.(?:srt|vtt|ass|ssa)$/i);
+  if (tail) {
+    const c = tail[1].toLowerCase();
+    if (c === 'zh' || c === 'chs' || c === 'cn' || c === 'hans') return { tag: '简中', rank: 0 };
+    if (c === 'cht' || c === 'tw' || c === 'hant') return { tag: '繁中', rank: 1 };
+    if (c === 'en' || c === 'eng') return { tag: '英文', rank: 3 };
+    if (c === 'ja' || c === 'jpn' || c === 'jp') return { tag: '日文', rank: 4 };
+    if (/^(fr|fre|de|ger|es|spa|it|ita|pt|por|ru|rus|nl|dut|sv|swe|da|dan|fi|fin|no|nor|pl|pol|cs|cze|sk|slo|hu|hun|ro|rum|bg|bul|uk|ukr|el|gre|tr|tur|ar|ara|he|heb|hi|hin|id|ind|ms|may|vi|vie|th|tha|km|khm|ko|kor|ak|af|afr|sq|alb|eu|baq|ca|cat|gl|glg|cy|wel|ga|gle|gd|gla|br|bre|co|cos|eo|epo|et|est|lv|lav|lt|lit|mt|mlt|sl|slv|mk|mac|sr|srp|hr|hrv|bs|bos|am|amh|so|som|sw|swa|yo|yor|ig|ibo|ha|hau|zu|zul|xh|xho|st|sot|sn|sna|ka|geo|hy|arm|az|aze|kk|kaz|uz|uzb|mn|mon|ky|kir|tg|tgk|tk|tuk|ti|tir|fa|per|ur|urd|bn|ben|ta|tam|te|tel|ml|mal|mr|mar|pa|pan|gu|guj|kn|kan|as|asm|or|ori|sa|san|ne|nep|si|sin|my|bur|lo|lao)$/.test(c)) return { tag: '', rank: 5 };
+  }
   if (/简体|简中|chs|zh[-_. ]?cn|zh[-_. ]?hans/.test(s)) return { tag: '简中', rank: 0 };
   if (/繁体|繁中|cht|zh[-_. ]?tw|zh[-_. ]?hk|zh[-_. ]?hant/.test(s)) return { tag: '繁中', rank: 1 };
   if (/双语|中英|中日|bilingual/.test(s)) return { tag: '双语', rank: 2 };
@@ -279,7 +289,7 @@ async function subSlotOracle(keys, src, tier, ctx, match, ocache, bag) {
   const finalItems = items.filter((it) => subRelevant(it, ctx, match));
   for (const it of finalItems) {
     const lang = subLangOf(it.name, it.langs);
-    bag.push({ src, tier, name: subDispName(it.name, ctx.code), url: it.url, fmt: it.fmt, lang: lang.tag, langRank: lang.rank, score: subScoreItem(it.norm, ctx, match) });
+    bag.push({ src, tier, name: subDispName(it.name, ctx.code), url: it.url, fmt: it.fmt, lang: lang.tag, langRank: lang.rank, score: subScoreItem(it.norm, ctx, match), dur: it.norm.duration });
   }
 }
 async function subFromSubtitleCat(ctx, match, bag) {
@@ -309,6 +319,19 @@ async function subFromSubtitleCat(ctx, match, bag) {
     }
   }));
 }
+// 时长后缀（2026-11-02）：oracle 给毫秒（>100000 视为毫秒除 1000），
+// 秒级原值直接用；无时长不显示、不编造。
+function subDurStr(v) {
+  let s = Number(v) || 0;
+  if (s > 100000) s = Math.floor(s / 1000);
+  if (s <= 0) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+  const ss = String(sec).padStart(2, '0');
+  return h > 0 ? h + ':' + mm + ':' + ss : mm + ':' + ss;
+}
 function subMerge(items) {
   const sorted = items.slice().sort((a, b) =>
     (a.tier - b.tier) || (a.langRank - b.langRank) || (b.score - a.score) || String(a.name).localeCompare(String(b.name)));
@@ -322,7 +345,8 @@ function subMerge(items) {
     seenUrl.add(it.url);
     perTier[it.tier] = (perTier[it.tier] || 0) + 1;
     const cleanName = it.name.replace(/\.(srt|vtt|ass|ssa)$/i, '').slice(0, 60);
-    out.push({ name: it.src + '·' + (it.lang ? it.lang + '·' : '') + cleanName, url: it.url, format: it.fmt });
+    const dur = subDurStr(it.dur);
+    out.push({ name: it.src + '·' + (it.lang ? it.lang + '·' : '') + cleanName + (dur ? '·' + dur : ''), url: it.url, format: it.fmt });
   }
   return out;
 }
@@ -478,6 +502,40 @@ async function search(reqIn) {
     return { page: 1, pagecount: 1, list: [] };
   }
 }
+
+async function resolveMissavQuals(slug) {
+  try {
+    const code = String(slug || '').toLowerCase();
+    if (!/^[a-z0-9]+-[0-9]+[a-z]*$/.test(code)) return [];
+    const fr = await reqGet('https://missav.fans/cn/' + code, { 'User-Agent': UA, Referer: 'https://missav.fans/' });
+    if (fr.status !== 200 || !fr.body) return [];
+    const um = fr.body.match(/c-surrit\.mrstcdn\.store\\?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+      || fr.body.match(/surrit\.mrstcdn\.store\\?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    if (!um) return [];
+    const master = 'https://c-surrit.mrstcdn.store/' + um[1] + '/playlist.m3u8';
+    const proxied = 'https://missav-cover-vercel-acme-a76e1.vercel.app/api/m3u8?u=' + Buffer.from(master, 'utf8').toString('base64') + '&r=' + encodeURIComponent('https://missav.ws/');
+    const mr2 = await reqGet(proxied, { 'User-Agent': UA, Referer: 'https://missav.ws/' });
+    if (mr2.status !== 200 || !mr2.body || !mr2.body.includes('#EXTM3U')) return [];
+    const out = [];
+    const lines2 = String(mr2.body).split(/\r?\n/);
+    for (let i = 0; i < lines2.length; i++) {
+      const s2 = lines2[i].trim();
+      const res = s2.match(/RESOLUTION=\d+x(\d+)/);
+      if (s2.startsWith('#EXT-X-STREAM-INF') && res) {
+        const uri = (lines2[i + 1] || '').trim();
+        if (uri && !uri.startsWith('#')) {
+          let abs;
+          try { abs = new URL(uri, proxied).toString(); } catch (e) { abs = ''; }
+          if (abs) out.push({ h: parseInt(res[1], 10), url: abs });
+        }
+      }
+    }
+    out.sort((a, b) => b.h - a.h);
+    const hi = out.filter((q) => q.h >= 720);
+    return hi.length ? hi : out.slice(0, 1);
+  } catch (e) { return []; }
+}
+
 async function detail(reqIn) {
   const body = reqIn?.body || {};
   let slug = String(Array.isArray(body.id) ? body.id[0] : body.id || '');
@@ -515,6 +573,12 @@ async function detail(reqIn) {
       const proxy = proxyUrl(reqIn, '/proxy/m3u8', q.url, durl);
       lines.push({ name: q.h + 'p', url: proxy || q.url });
     }
+  }
+  if (!lines.length) {
+    // 站方自有 playlist 已 404（2026-12-02 实测全站）：同番号走 MissAV fans
+    // 取 surrit uuid，经 MissAV Vercel 代理出 ≥720p 档位（真机已证链路）。
+    const mq = await resolveMissavQuals(slug);
+    for (const q of mq) lines.push({ name: q.h + 'p', url: q.url });
   }
   if (!lines.length) {
     // 主清单取不到时退回自适应线（仍走代理，主清单 variant 行由代理改写）

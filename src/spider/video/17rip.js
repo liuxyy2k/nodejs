@@ -100,13 +100,59 @@ async function timedFetchText(url, headers, timeoutMs) {
 }
 
 // 取页面 HTML: 框架 req 优先，fetch 兜底
+const SITE_FETCH = 'https://site-fetch.li768435813.workers.dev';
+function looksReal(s) {
+  return !!s && s.length > 300 && !/Your request was blocked|Just a moment|Checking your browser|Attention Required|cf-challenge/i.test(s);
+}
 async function getHtml(url, timeoutMs) {
   const headers = { 'User-Agent': UA, 'Referer': REFERER, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
-  try {
-    const { data, status } = await req.get(url, { headers, timeout: timeoutMs || 15000 });
-    if (status === 200 && typeof data === 'string' && data) return data;
-  } catch (e) { /* 换 fetch */ }
-  return timedFetchText(url, headers, timeoutMs || 15000);
+  const legs = [
+    (async () => { try { const { data, status } = await req.get(url, { headers, timeout: timeoutMs || 15000 }); return (typeof data === 'string' && data) ? data : (data && typeof data === 'object' ? JSON.stringify(data) : ''); } catch (e) { return ''; } })(),
+    (async () => { try { return await timedFetchText(SITE_FETCH + '/?u=' + encodeURIComponent(url), headers, 20000); } catch (e) { return ''; } })(),
+    (async () => { try { return await timedFetchText('https://r.jina.ai/' + url, { ...headers, 'x-respond-with': 'html' }, 20000); } catch (e) { return ''; } })(),
+  ];
+  return await new Promise((resolve) => {
+    let done = false, left = legs.length, best = '';
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    legs.forEach((p) => {
+      Promise.resolve(p).then((v) => {
+        v = v || '';
+        if (v.length > best.length) best = v;
+        if (looksReal(v)) { finish(v); return; }
+        if (--left <= 0) finish(best);
+      }).catch(() => { if (--left <= 0) finish(best); });
+    });
+    setTimeout(() => finish(best), 12000);
+  });
+}
+function extractPlayerAaaa(html) {
+  const src = String(html || '');
+  const i = src.indexOf('player_aaaa');
+  if (i < 0) return null;
+  const j = src.indexOf('{', i);
+  if (j < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let k = j; k < src.length; k++) {
+    const c = src[k];
+    if (esc) { esc = false; continue; }
+    if (c === '\\') { esc = true; continue; }
+    if (c === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) { try { return JSON.parse(src.slice(j, k + 1)); } catch (e) { return null; } } }
+  }
+  return null;
+}
+
+// 站方列表改 AJAX（/index.php/ajax/data.html），HTML 页已无卡片
+async function fetchAjaxList(tid, page, wd) {
+  const url = SITE + '/index.php/ajax/data.html?mid=1&page=' + page + '&limit=20' + (wd ? '&wd=' + encodeURIComponent(wd) : '&tid=' + encodeURIComponent(tid));
+  const txt = await getHtml(url);
+  if (!txt) return { list: [], pagecount: page, total: 0 };
+  let j = null;
+  try { j = JSON.parse(txt); } catch (e) { return { list: [], pagecount: page, total: 0 }; }
+  const list = ((j && j.list) || []).filter(v => v && v.vod_id).map(v => ({ vod_id: String(v.vod_id), vod_name: clean(v.vod_name || ''), vod_pic: fixUrl(v.vod_pic || ''), vod_remarks: clean(v.vod_remarks || '') }));
+  return { list, pagecount: (j && j.pagecount) || page, total: (j && j.total) || list.length };
 }
 
 // 解析网格卡片 (首页/分类通用: public-list-box)
@@ -186,8 +232,7 @@ async function init(reqIn) {
 
 async function home(reqIn) {
   const cls = CATS.map(c => ({ type_id: c.type_id, type_name: c.type_name }));
-  const html = await getHtml(SITE + '/');
-  const list = html ? parseCards(html).slice(0, 30) : [];
+  const list = (await fetchAjaxList('1', 1, '')).list.slice(0, 30);
   return { class: cls, list };
 }
 
@@ -195,11 +240,9 @@ async function category(reqIn) {
   const body = reqIn?.body || {};
   const tid = t(body.tid || body.id) || '1';
   const page = Math.max(1, parseInt(body.page, 10) || 1);
-  const html = await getHtml(catUrl(tid, page));
-  if (!html) return { page, pagecount: page, limit: 48, total: 0, list: [] };
-  const list = parseCards(html);
-  const pc = parsePagecount(html);
-  return { page, pagecount: Math.max(pc, page), limit: 48, total: list.length, list };
+  const aj = await fetchAjaxList(tid, page, '');
+  const list = aj.list;
+  return { page, pagecount: Math.max(aj.pagecount, page), limit: 20, total: aj.total, list };
 }
 
 async function detail(reqIn) {
@@ -285,7 +328,8 @@ async function play(reqIn) {
   const purl = fixUrl(id);
   const html = await getHtml(purl, 12000);
   if (!html) return subAttach({ parse: 1, jx: 0, url: purl, header: { 'User-Agent': UA, 'Referer': REFERER } }, subsP);
-  const dm = html.match(/var\s+player_aaaa\s*=\s*(\{[\s\S]*?\})\s*<\/script>/) || html.match(/var\s+player_aaaa\s*=\s*(\{[^{}]*\})/);
+  const pd0 = extractPlayerAaaa(html);
+  const dm = pd0 ? [null, JSON.stringify(pd0)] : null;
   if (!dm) return subAttach({ parse: 1, jx: 0, url: purl, header: { 'User-Agent': UA, 'Referer': REFERER } }, subsP);
   let pd = null;
   try { pd = JSON.parse(dm[1]); } catch (e) { /* fallthrough */ }
@@ -304,13 +348,8 @@ async function search(reqIn) {
   const wd = t(body.wd);
   const page = Math.max(1, parseInt(body.page, 10) || 1);
   if (!wd) return { page, pagecount: page, limit: 10, total: 0, list: [] };
-  const enc = encodeURIComponent(wd);
-  const url = page > 1 ? `${SITE}/vodsearch/${enc}----------${page}---.html` : `${SITE}/vodsearch/${enc}-------------.html`;
-  const html = await getHtml(url);
-  if (!html) return { page, pagecount: page, limit: 10, total: 0, list: [] };
-  const list = parseSearchCards(html);
-  const pc = parsePagecount(html);
-  return { page, pagecount: Math.max(pc, page), limit: 10, total: list.length, list };
+  const aj = await fetchAjaxList('', page, wd);
+  return { page, pagecount: Math.max(aj.pagecount, page), limit: 20, total: aj.total, list: aj.list };
 }
 
 // ---------------- 字幕聚合 (Layer A 铺开, 2026-10-23) ----------------
@@ -343,7 +382,7 @@ async function subHttp(url, headers, timeoutMs) {
       validateStatus: () => true,
       maxRedirects: 5,
     });
-    const text = typeof r.data === 'string' ? r.data : (r.data == null ? '' : String(r.data));
+    const text = typeof r.data === 'string' ? r.data : (r.data == null ? '' : JSON.stringify(r.data));
     const ok = r.status >= 200 && r.status < 300;
     return { status: r.status || 0, body: ok ? text : '' };
   } catch (e) {
