@@ -9,6 +9,8 @@ const site = 'https://javcosmos.com';
 /* ------------------------------------------------------------------ */
 
 const jar = new Map();
+let gateAt = 0;
+let gateTask = null;
 
 function cookieString() {
     return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
@@ -24,10 +26,11 @@ function absorb(resp) {
     }
 }
 
-let gateTask = null;
+function passGate(force = false) {
+    if (!force && gateTask && Date.now() - gateAt < 20 * 60 * 1000) return gateTask;
+    if (gateTask && gateAt && Date.now() - gateAt < 1500) return gateTask;
 
-function passGate() {
-    if (gateTask) return gateTask;
+    gateAt = Date.now();
     gateTask = axios
         .post(`${site}/_browse/gate`, '', {
             headers: {
@@ -48,19 +51,15 @@ function passGate() {
         })
         .then((resp) => {
             absorb(resp);
-            if (resp.status >= 400) gateTask = null;
             return resp;
         })
-        .catch(() => {
-            gateTask = null;
-            return null;
-        });
+        .catch(() => null);
     return gateTask;
 }
 
 async function request(reqUrl, headers = {}) {
     await passGate();
-    const resp = await axios.get(reqUrl, {
+    let resp = await axios.get(reqUrl, {
         headers: {
             'User-Agent': UA,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -73,6 +72,25 @@ async function request(reqUrl, headers = {}) {
         validateStatus: () => true,
     });
     absorb(resp);
+
+    // 门禁过期时补一次
+    if (resp.status === 403 || resp.status === 401) {
+        await passGate(true);
+        resp = await axios.get(reqUrl, {
+            headers: {
+                'User-Agent': UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+                'Referer': `${site}/`,
+                'Cookie': cookieString(),
+                ...headers,
+            },
+            timeout: 25000,
+            validateStatus: () => true,
+        });
+        absorb(resp);
+    }
+
     if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
     return resp.data;
 }
@@ -90,6 +108,35 @@ function cleanPic(u) {
 function pickCode(text) {
     const m = String(text || '').match(/([A-Za-z]{2,10}-\d{2,6})/);
     return m ? m[1].toUpperCase() : '';
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 把外部传进来的 id 归一成站点作品数字 id。
+ * 支持：纯数字 / "99996" / "正片$99996" / "SSIS-806"（番号走搜索反查）
+ */
+async function normalizeWorkId(raw) {
+    const text = String(raw || '').trim();
+    const tail = text.split('$').pop().trim();
+    const direct = tail.match(/\d{3,}/);
+    if (/^\d+$/.test(tail) && direct) return direct[0];
+
+    const code = pickCode(tail);
+    if (code) {
+        try {
+            const html = await request(`${site}/search?q=${encodeURIComponent(code)}`);
+            const $ = load(html);
+            const list = parseVods($);
+            const hit = list.find((v) => (v.vod_remarks || '').toUpperCase().includes(code));
+            if (hit) return String(hit.vod_id);
+            if (list[0]) return String(list[0].vod_id);
+        } catch (e) {
+            /* 反查失败返回空，避免拿错 id */
+        }
+        return '';
+    }
+    return direct ? direct[0] : '';
 }
 
 /* ------------------------------------------------------------------ */
@@ -153,22 +200,43 @@ function hasNextPage($, page) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 播放会话                                                            */
+/* 播放地址                                                            */
+/*                                                                     */
+/* 站点两条线：                                                        */
+/*   线 1  /api/video/sessions → /api/video/media/stream?ticket=...    */
+/*         是本站代理的 HLS，票据和浏览器 Cookie 绑定，请求必须带      */
+/*         同一份 Cookie，否则 403 Media ticket is not for this browser*/
+/*   线 2  /api/video/r2      → R2 预签名 MP4 直链（4 小时有效）      */
+/*         不绑 Cookie，任何播放器直接能拉，优先用这条                 */
+/*                                                                     */
+/* 媒体接口有严格限流（同 IP 短时间十几次就 429 rate_limited），       */
+/* 所以这里做三件事：串行排队 + 失败退避重试 + 结果缓存。              */
 /* ------------------------------------------------------------------ */
 
-const sessionCache = new Map();
+const playCache = new Map(); // id -> { url, kind, header, expireAt }
+const deadCache = new Map(); // id -> 时间戳（确认没片源，短时间别再打接口）
+const API_GAP = 900;
+let apiChain = Promise.resolve();
+let apiLast = 0;
 
-async function createPlaySession(workId) {
-    const cached = sessionCache.get(String(workId));
-    if (cached && cached.expiresAt && cached.expiresAt * 1000 > Date.now() + 30000) {
-        return cached;
-    }
+function queued(fn) {
+    const run = apiChain.then(async () => {
+        const wait = Math.max(0, apiLast + API_GAP - Date.now());
+        if (wait > 0) await sleep(wait);
+        apiLast = Date.now();
+        return fn();
+    });
+    apiChain = run.then(
+        () => undefined,
+        () => undefined
+    );
+    return run;
+}
 
+async function mediaApi(path, body, workId) {
     await passGate();
-    const resp = await axios.post(
-        `${site}/api/video/sessions`,
-        { workId: Number(workId), direct: true },
-        {
+    const resp = await queued(() =>
+        axios.post(`${site}${path}`, body, {
             headers: {
                 'User-Agent': UA,
                 'Accept': 'application/json',
@@ -180,15 +248,88 @@ async function createPlaySession(workId) {
             },
             timeout: 25000,
             validateStatus: () => true,
-        }
+        })
     );
     absorb(resp);
+    return { status: resp.status, data: resp.data && typeof resp.data === 'object' ? resp.data : {} };
+}
 
-    const data = resp.status < 400 ? resp.data || null : null;
-    if (data && data.playlistUrl) {
-        sessionCache.set(String(workId), data);
-        return data;
+function cacheGet(id) {
+    const hit = playCache.get(String(id));
+    if (!hit) return null;
+    if (hit.expireAt && hit.expireAt < Date.now() + 60000) {
+        playCache.delete(String(id));
+        return null;
     }
+    return hit;
+}
+
+/**
+ * 取某部作品的播放地址
+ * @param {string|number} workId
+ * @param {{retry?: boolean}} opt
+ * @returns {Promise<{url:string, kind:string, header:object}|null>}
+ */
+async function resolvePlay(workId, opt = {}) {
+    const id = String(workId);
+    const cached = cacheGet(id);
+    if (cached) return cached;
+
+    const attempts = opt.retry === false ? 1 : 3;
+    let sawUnavailable = false;
+
+    for (let i = 0; i < attempts; i++) {
+        // 线 2：R2 MP4 直链（免 Cookie，最省事）
+        const r2 = await mediaApi('/api/video/r2', { workId: Number(id) }, id);
+        if (r2.data && r2.data.fileUrl) {
+            const out = {
+                url: r2.data.fileUrl,
+                kind: 'mp4',
+                header: { 'User-Agent': UA },
+                expireAt: Date.now() + 3 * 60 * 60 * 1000,
+            };
+            playCache.set(id, out);
+            deadCache.delete(id);
+            return out;
+        }
+        if (r2.status === 429 || r2.status === 401 || r2.data.status === 'rate_limited' || r2.data.status === 'guest_limit') {
+            if (i < attempts - 1) {
+                await sleep(1800 * (i + 1));
+                continue;
+            }
+        }
+        if (r2.data.status === 'not_found' || r2.status === 404) sawUnavailable = true;
+
+        // 线 1：播放会话 + 本站代理 HLS（要同一份 Cookie）
+        const ses = await mediaApi('/api/video/sessions', { workId: Number(id), direct: true }, id);
+        if (ses.data && ses.data.playlistUrl) {
+            const out = {
+                url: absUrl(ses.data.playlistUrl),
+                kind: 'hls',
+                header: {
+                    'User-Agent': UA,
+                    'Referer': `${site}/work/${id}`,
+                    'Cookie': cookieString(),
+                },
+                expireAt: ses.data.expiresAt ? ses.data.expiresAt * 1000 - 120000 : Date.now() + 40 * 60 * 1000,
+            };
+            playCache.set(id, out);
+            deadCache.delete(id);
+            return out;
+        }
+        if (ses.status === 429 || ses.status === 401 || ses.data.status === 'rate_limited' || ses.data.status === 'guest_limit') {
+            if (i < attempts - 1) {
+                await sleep(1800 * (i + 1));
+                continue;
+            }
+        }
+        if (ses.status === 404 || ses.data.status === 'unavailable') {
+            deadCache.set(id, Date.now());
+        }
+        break;
+    }
+
+    if (sawUnavailable) deadCache.set(id, Date.now());
     return null;
 }
 
@@ -268,7 +409,8 @@ async function category(inReq, _outResp) {
 }
 
 async function detail(inReq, _outResp) {
-    const id = String(inReq.body.id || '').replace(/[^\d]/g, '');
+    const id = await normalizeWorkId(inReq.body && inReq.body.id);
+    if (!id) return { list: [] };
     const url = `${site}/work/${id}`;
     const html = await request(url);
     const $ = load(html);
@@ -315,8 +457,23 @@ async function detail(inReq, _outResp) {
     const year = pubdate.slice(0, 4);
     const duration = facts['时长'] || '';
 
-    const session = await createPlaySession(id);
-    const playable = Boolean(session && session.playlistUrl);
+    /* 播放地址：详情里直接给真地址。
+       有缓存直接复用；没缓存打一次媒体接口（不重试，避免详情页刷列表时被限流拖慢），
+       万一这次碰上限流，就退回 id 形式，播放时 /play 再当场解析，不会出现空地址。 */
+    let play = cacheGet(id);
+    if (!play && !deadCache.has(id)) {
+        play = await resolvePlay(id, { retry: false });
+    }
+
+    const knownDead = !play && deadCache.has(id);
+    const playUrl = play ? play.url : knownDead ? '' : id;
+    const remarks = play
+        ? play.kind === 'mp4'
+            ? '可播放 · MP4'
+            : '可播放 · HLS'
+        : knownDead
+        ? '暂无片源'
+        : '点击解析播放';
 
     let name = title;
     if (code && name.toUpperCase().startsWith(code.toUpperCase())) {
@@ -336,7 +493,7 @@ async function detail(inReq, _outResp) {
                 vod_year: year,
                 vod_area: '日本',
                 vod_lang: '日语',
-                vod_remarks: playable ? '可播放' : '暂无资源',
+                vod_remarks: remarks,
                 vod_actor: actresses.join(','),
                 vod_director: facts['导演'] || '',
                 vod_serial: code,
@@ -344,31 +501,45 @@ async function detail(inReq, _outResp) {
                 vod_duration: duration,
                 vod_content: contentParts.join('\n'),
                 vod_play_from: 'javcosmos',
-                vod_play_url: playable ? `正片$${id}` : '',
+                vod_play_url: knownDead ? '' : `正片$${playUrl}`,
             },
         ],
     };
 }
 
 async function play(inReq, _outResp) {
-    const id = String(inReq.body.id || '')
-        .split('$')
-        .pop()
-        .replace(/[^\d]/g, '');
+    const raw = String((inReq.body && inReq.body.id) || '').trim();
+    if (!raw) return { parse: 0, url: '' };
+
+    // 传进来的是已经解析好的地址（详情里下发的那种），直接回给播放器
+    if (/^https?:\/\//i.test(raw)) {
+        const m = raw.match(/\/works\/(\d+)\//);
+        if (m) {
+            const fresh = await resolvePlay(m[1]);
+            if (fresh) return { parse: 0, url: fresh.url, header: fresh.header };
+        }
+        if (/javcosmos\.com\/api\/video\//i.test(raw)) {
+            return {
+                parse: 0,
+                url: raw,
+                header: {
+                    'User-Agent': UA,
+                    'Referer': `${site}/`,
+                    'Cookie': cookieString(),
+                },
+            };
+        }
+        return { parse: 0, url: raw };
+    }
+
+    // 传进来的是作品 id / 番号（详情里可能给的就是 id）
+    const id = await normalizeWorkId(raw);
     if (!id) return { parse: 0, url: '' };
 
-    const session = await createPlaySession(id);
-    if (!session || !session.playlistUrl) return { parse: 0, url: '' };
+    const play = await resolvePlay(id, { retry: true });
+    if (!play) return { parse: 0, url: '' };
 
-    return {
-        parse: 0,
-        url: absUrl(session.playlistUrl),
-        header: {
-            'User-Agent': UA,
-            'Referer': `${site}/work/${id}`,
-            'Cookie': cookieString(),
-        },
-    };
+    return { parse: 0, url: play.url, header: play.header };
 }
 
 async function search(inReq, _outResp) {
@@ -387,7 +558,7 @@ async function search(inReq, _outResp) {
 export default {
     meta: {
         key: 'javcosmos',
-        name: '🌌JavCosmos',
+        name: '🌸JavCosmos',
         type: 3,
     },
     api: async (fastify) => {
