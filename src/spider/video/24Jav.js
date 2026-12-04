@@ -5,7 +5,7 @@ const UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 ' +
   '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 
-const SITE = process.env.SITE || 'https://你要填的域名';   // ← 必改
+const SITE = process.env.SITE || 'https://www4.24-jav.com';   // ← 必改
 const site = String(SITE).replace(/\/+$/, '');
 
 const PLAYER_REFERER = 'https://mee18player.com/';
