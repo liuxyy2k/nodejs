@@ -8,7 +8,7 @@ import { load } from 'cheerio';
 
 const UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const site = 'hhttps://51avhd.com';
+const site = 'https://51avhd.com';
 
 const BASE_HEADERS = {
     'User-Agent': UA,
