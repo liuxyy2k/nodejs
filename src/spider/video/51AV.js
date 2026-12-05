@@ -8,7 +8,7 @@ import { load } from 'cheerio';
 
 const UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const site = 'https://brief.rwekgkigx.cc';
+const site = 'hhttps://51avhd.com';
 
 const BASE_HEADERS = {
     'User-Agent': UA,
@@ -25,6 +25,26 @@ const http = axios.create({
     headers: BASE_HEADERS,
     validateStatus: () => true,
 });
+
+function e64(s) {
+    try { return Buffer.from(s || '').toString('base64'); } catch { return ''; }
+}
+
+function d64(s) {
+    try { return Buffer.from(s || '', 'base64').toString('utf-8'); } catch { return ''; }
+}
+
+function aesDecrypt(buf) {
+    const key      = Buffer.from('f5d965df75336270');
+    const iv       = Buffer.from('97b60394abc2fbe1');
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+    return Buffer.concat([decipher.update(buf), decipher.final()]);
+}
+
+const PORT   = process.env.DEV_HTTP_PORT || 9988;
+function proxyImgUrl(raw) {
+    return `http://127.0.0.1:${PORT}/spider/51av/3/img?url=${encodeURIComponent(e64(raw))}`;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -221,7 +241,7 @@ function parseList($) {
         list.push({
             vod_id: id,
             vod_name: name,
-            vod_pic: pic,
+            vod_pic: proxyImgUrl(pic),
             vod_remarks: remarks,
         });
     });
@@ -542,6 +562,35 @@ async function search(inReq, _outResp) {
     };
 }
 
+async function imgProxy(inReq, reply) {
+    try {
+        let raw = d64(inReq.query.url);
+        const match = raw.match(/loadBannerDirect\('([^']*)'/);
+        if (match) raw = match[1];
+        if (!raw) return reply.code(404).send('');
+
+        const resp = await axios.get(raw, {
+            headers: {
+                'User-Agent': UA,
+                'Referer':    `${site}/`,
+                'Origin':     site,
+            },
+            responseType: 'arraybuffer',
+            timeout:      10000,
+        });
+
+        const decrypted = aesDecrypt(Buffer.from(resp.data));
+        let   ct        = 'image/jpeg';
+        if (decrypted[0] === 0x89 && decrypted[1] === 0x50) ct = 'image/png';
+        else if (decrypted.slice(0, 4).toString() === 'GIF8')  ct = 'image/gif';
+
+        reply.header('Content-Type', ct).send(decrypted);
+    } catch (e) {
+        console.error('imgProxy error:', e.message);
+        reply.code(500).send('');
+    }
+}
+
 export default {
     meta: {
         key: 'brief51av',
@@ -555,5 +604,6 @@ export default {
         fastify.post('/detail', detail);
         fastify.post('/play', play);
         fastify.post('/search', search);
+        fastify.get('/img',  imgProxy);
     },
 };
