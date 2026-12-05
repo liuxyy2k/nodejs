@@ -5,6 +5,8 @@
  */
 import axios from 'axios';
 import { load } from 'cheerio';
+import crypto from 'crypto';
+
 
 const UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -43,7 +45,7 @@ function aesDecrypt(buf) {
 
 const PORT   = process.env.DEV_HTTP_PORT || 9988;
 function proxyImgUrl(raw) {
-    return `http://127.0.0.1:${PORT}/spider/51av/3/img?url=${encodeURIComponent(e64(raw))}`;
+    return `http://127.0.0.1:${PORT}/spider/brief51av/3/img?url=${encodeURIComponent(e64(raw))}`;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

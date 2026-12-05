@@ -19,8 +19,28 @@ const PLAYER_HEADERS = {
 };
 
 /* ---------- 工具 ---------- */
-const b64e = (s) => Buffer.from(String(s), 'utf8').toString('base64url');
-const b64d = (s) => Buffer.from(String(s), 'base64url').toString('utf8');
+function b64e(str) {
+    return Buffer.from(String(str || ''), 'utf8')
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+}
+
+function b64d(str) {
+    let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    try { return Buffer.from(s, 'base64').toString('utf8'); } catch { return ''; }
+}
+
+/* 兼容已经生成过的旧链接 */
+function decodeAny(str) {
+    const raw = String(str || '');
+    if (!raw) return '';
+    if (/[-_]/.test(raw)) return b64d(raw);
+    return b64d(raw.replace(/\+/g, '-').replace(/\//g, '_'));
+}
+
 
 function proxyBase(req) {
     const prefix = String(req?.server?.prefix || '/spider/xeden/3').replace(/\/+$/, '');
@@ -169,15 +189,54 @@ async function resolveHls(embedUrl, slug) {
 
 const hlsCache = new Map(); // pageUrl -> { m3u8, at }
 
-async function resolveHlsCached(embedUrl, slug) {
-    const key = /^https?:\/\//i.test(embedUrl || '') ? embedUrl : `slug:${slug}`;
-    const hit = hlsCache.get(key);
-    if (hit && Date.now() - hit.at < 90 * 1000) return hit;
-    const res = await resolveHls(embedUrl, slug);
-    if (hlsCache.size > 300) hlsCache.clear();
-    hlsCache.set(key, { ...res, at: Date.now() });
-    return hlsCache.get(key);
+const HLS_TTL_MS = 10 * 60 * 1000;
+
+async function hlsAlive(url, referer) {
+    if (!url) return false;
+    try {
+        const r = await fetch(url, {
+            headers: {
+                'User-Agent': UA,
+                'Referer': referer || `${site}/`,
+                'Accept': '*/*',
+                'Range': 'bytes=0-2048',
+            },
+            signal: AbortSignal.timeout(8000),
+        });
+        const head = (await r.text()).slice(0, 2048);
+        return r.ok && /#EXTM3U/i.test(head);
+    } catch { return false; }
 }
+
+async function resolveHlsCached(pageUrl, slug, force = false) {
+    const key = `${slug || ''}|${pageUrl || ''}`;
+
+    if (!force) {
+        const hit = hlsCache.get(key);
+        if (hit && Date.now() - hit.at < HLS_TTL_MS) {
+            if (!hit.m3u8 || (await hlsAlive(hit.m3u8, hit.pageUrl))) return hit;
+        }
+    }
+
+    hlsCache.delete(key);
+    let fresh = { m3u8: '', pageUrl: pageUrl || '' };
+    try { fresh = await resolveHls(pageUrl, slug); } catch { /* ignore */ }
+
+    if (fresh && fresh.m3u8) {
+        const item = { m3u8: fresh.m3u8, pageUrl: fresh.pageUrl || pageUrl || '', at: Date.now() };
+        hlsCache.set(key, item);
+        return item;
+    }
+    return { m3u8: '', pageUrl: pageUrl || '' };
+}
+
+/* 代理地址统一生成 */
+function proxyUrlFor(inReq, ext, upUrl, pageUrl) {
+    const base = (typeof proxyBase === 'function' ? proxyBase(inReq) : '') || '';
+    const qs = new URLSearchParams({ u: b64e(upUrl), p: b64e(pageUrl || '') }).toString();
+    return `${base}${PROXY_PREFIX}.${ext}?${qs}`;
+}
+
 
 /* ---------- 代理：上游流请求 ---------- */
 function upstreamHeaders(target, pageUrl) {
@@ -331,55 +390,78 @@ async function refreshUpstream(target, pageUrl) {
     return '';
 }
 
-async function proxyStream(req, reply) {
-    const u = req.query?.u;
-    const page = req.query?.p ? b64d(req.query.p) : '';
-    if (!u) return reply.code(400).send('missing u');
+const ALLOW_EXT = ['m3u8', 'txt', 'ts', 'm4s', 'mp4', 'key', 'aac', 'vtt', 'jpg', 'png'];
 
-    let target;
-    try {
-        target = b64d(u);
-    } catch {
-        return reply.code(400).send('bad u');
-    }
-    if (!/^https?:\/\//i.test(target)) return reply.code(400).send('bad target');
-
-    let playlistUrl = target;
-    let upstream;
-    try {
-        upstream = await fetchUpstream(target, page);
-    } catch (e) {
-        return reply.code(502).send(`upstream error: ${e.message}`);
-    }
-
-    if ([403, 404, 410].includes(upstream.status)) {
-        const fresh = await refreshUpstream(target, page).catch(() => '');
-        if (fresh) {
-            try {
-                upstream = await fetchUpstream(fresh, page);
-                playlistUrl = fresh;
-            } catch {
-                /* 保留第一次的结果 */
-            }
-        }
-    }
-
-    const text = upstream.buf.toString('utf8');
-    if (/mpegurl/i.test(upstream.type) || text.startsWith('#EXTM3U')) {
-        const body = rewritePlaylist(text, playlistUrl, proxyBase(req), page);
-        return reply
-            .code(200)
-            .header('Content-Type', 'application/vnd.apple.mpegurl')
-            .header('Content-Length', Buffer.byteLength(body))
-            .send(body);
-    }
-
-    return reply
-        .code(upstream.status === 200 ? 200 : 502)
-        .header('Content-Type', upstream.type || 'application/octet-stream')
-        .header('Content-Length', upstream.buf.length)
-        .send(upstream.buf);
+function extOf(u) {
+    const m = String(u).split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
+    const e = m ? m[1].toLowerCase() : 'txt';
+    return ALLOW_EXT.includes(e) ? e : 'txt';
 }
+
+function rewriteM3u8(text, m3u8Url, pageUrl, prefix, host) {
+    const wrap = (u) => {
+        let abs = '';
+        try { abs = new URL(u, m3u8Url).toString(); } catch { return u; }
+        return `${host}${prefix}.${extOf(abs)}?u=${b64e(abs)}&p=${b64e(pageUrl || m3u8Url)}`;
+    };
+
+    return String(text).split('\n').map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (_, u) => `URI="${wrap(u)}"`);
+        return wrap(t);
+    }).join('\n');
+}
+
+async function proxyStream(req, reply) {
+    const upUrl = decodeAny(req.query?.u);
+    const pageUrl = decodeAny(req.query?.p) || `${site}/`;
+    if (!upUrl) return reply.code(400).send('');
+
+    let origin = site;
+    try { origin = new URL(pageUrl).origin; } catch { /* ignore */ }
+
+    let r;
+    try {
+        r = await fetch(upUrl, {
+            headers: {
+                'User-Agent': UA,
+                'Referer': pageUrl,
+                'Origin': origin,
+                'Accept': '*/*',
+                ...(req.headers?.range ? { Range: req.headers.range } : {}),
+            },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(25000),
+        });
+    } catch {
+        return reply.code(502).send('');
+    }
+
+    const ct = String(r.headers.get('content-type') || '');
+    const isM3u8 = /mpegurl/i.test(ct) || /\.(m3u8|txt)(\?|$)/i.test(upUrl);
+
+    reply.code(r.status);
+    reply.header('access-control-allow-origin', '*');
+    reply.header('cache-control', 'no-store');
+
+    if (isM3u8) {
+        const text = await r.text();
+        const prefix = String(req.url || '').split('?')[0].replace(/\.[a-z0-9]+$/i, '');
+        const host = `${req.headers?.['x-forwarded-proto'] || 'http'}://${req.headers?.['x-forwarded-host'] || req.headers?.host || ''}`;
+        reply.header('content-type', 'application/vnd.apple.mpegurl');
+        return reply.send(rewriteM3u8(text, upUrl, pageUrl, prefix, host));
+    }
+
+    if (ct) reply.header('content-type', ct);
+    const cr = r.headers.get('content-range');
+    if (cr) reply.header('content-range', cr);
+    const ar = r.headers.get('accept-ranges');
+    if (ar) reply.header('accept-ranges', ar);
+
+    return reply.send(Buffer.from(await r.arrayBuffer()));
+}
+
 
 /* ---------- vods 映射 ---------- */
 function mapVod(v) {
@@ -557,52 +639,59 @@ async function detail(inReq, _outResp) {
             vod_director: '',
             vod_content: [content, cats && `分类: ${cats}`, tags && `标签: ${tags}`].filter(Boolean).join('\n'),
             vod_play_from: 'XEDEN',
-            vod_play_url: `正片$${playUrl}`,
+            vod_play_url: playUrl ? `正片$${playUrl}` : '',
         }],
     };
 }
 
 async function play(inReq, _outResp) {
-    const header = { 'User-Agent': UA, Referer: `${site}/` };
-    const base = proxyBase(inReq);
+    const header = { 'User-Agent': UA, 'Referer': `${site}/` };
     let target = String(inReq?.body?.id || '').trim();
+    if (!target) return { parse: 0, url: '', header };
 
-    // 传 slug 时现场换播放页
-    if (target && !/^https?:\/\//i.test(target)) {
+    if (target.includes('$')) target = target.split('$').pop().trim();
+    if (target.includes('#')) target = target.split('#').pop().trim();
+    if (!target) return { parse: 0, url: '', header };
+
+    /* 已是本插件代理地址，透传 */
+    if (target.includes(`${PROXY_PREFIX}.`) || target.includes(`${PROXY_PREFIX}/`)) {
+        return { parse: 0, url: target, header };
+    }
+
+    /* 传 slug：现场换播放页 */
+    if (!/^https?:\/\//i.test(target)) {
         try {
             const st = await apiGet(`/api/videos/${encodeURIComponent(target)}/stream`);
-            target = deobfuscate(st?.embedUrl) || deobfuscate(st?.streamUrl) || `${site}/embed/${encodeURIComponent(target)}`;
+            target =
+                deobfuscate(st?.embedUrl) ||
+                deobfuscate(st?.streamUrl) ||
+                deobfuscate(st?.video?.embedUrl) ||
+                deobfuscate(st?.data?.embedUrl) ||
+                `${site}/embed/${encodeURIComponent(target)}`;
         } catch {
             target = `${site}/embed/${encodeURIComponent(target)}`;
         }
     }
 
-    // 已经是本插件代理地址（detail 生成的），直接透传
-    if (target.includes(`${PROXY_PREFIX}.`)) {
+    /* 直链 m3u8 先验活 */
+    if (/\.m3u8(\?|$)/i.test(target) && (await hlsAlive(target))) {
         return { parse: 0, url: target, header };
     }
 
-    // 指向 m3u8 的直接转发
-    if (/\.m3u8(\?|$)/i.test(target)) {
-        return { parse: 0, url: target, header };
-    }
+    const slugFromUrl =
+        (target.match(/\/(?:play|embed|v|video)\/(?:index\/)?([^/?#]+)/i) || [])[1] || '';
 
-    const slugFromUrl = (target.match(/\/play\/index\/([^/?#]+)/) || [])[1] || '';
-    try {
-        const hls = await resolveHlsCached(target, slugFromUrl);
-        if (hls.m3u8) {
-            return {
-                parse: 0,
-                url: `${base}${PROXY_PREFIX}.m3u8?u=${b64e(hls.m3u8)}&p=${b64e(hls.pageUrl)}`,
-                header,
-            };
+    /* 两轮：第二轮强制跳过缓存 */
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const hls = await resolveHlsCached(target, slugFromUrl, attempt > 0);
+        if (hls && hls.m3u8) {
+            return { parse: 0, url: proxyUrlFor(inReq, 'm3u8', hls.m3u8, hls.pageUrl), header };
         }
-    } catch {
-        /* 回退嗅探 */
     }
 
     return { parse: 1, url: target, header };
 }
+
 
 async function search(inReq, _outResp) {
     const wd = String(inReq?.body?.wd || '').trim();
@@ -646,8 +735,10 @@ export default {
         fastify.post('/search', search);
 
         // 播放代理
-        for (const ext of ['m3u8', 'ts', 'm4s', 'mp4', 'key', 'aac']) {
+        for (const ext of ALLOW_EXT) {
             fastify.get(`${PROXY_PREFIX}.${ext}`, proxyStream);
+            fastify.get(`${PROXY_PREFIX}/${ext}`, proxyStream);
         }
+        
     },
 };
