@@ -365,6 +365,7 @@ import aczei from "./spider/video/aczei.js";
 import avmates from "./spider/video/avmates.js";
 import javcosmos from "./spider/video/javcosmos.js";
 import ksou from "./spider/video/ksou.js";
+import av51 from "./spider/video/51AV.js";
 import liveSource from "./spider/video/liveSource.js";
 import mogg from "./spider/video/mogg.js";
 import leijing from "./spider/video/leijing.js";
@@ -401,7 +402,7 @@ export const getSpiders = async (server) => {
         dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv, javgg, hornjav, mythav, 
         vlxxsex, x3china, hohoj, movie, luoli, j18Tv, theporn, owoav, masexTv, ppporn, dnaav, xm, march, lxtv5, huoporn, rou233, fangsung, ero, tojav, 
         youavhub, paradisehill, avporn, dottaia, av3698, avgood, hayav, boxav, kissjav,
-        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates,
+        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates, av51,
         // ── 吃瓜 / 爆料 ──
         cg51, xigua51, cg57, aw51, bl51, hl51, sp51, ds51, cg91, cg911, dsj911, cg007, chig17, xzcg, cgw, baogua, hlcg, porncgw, bgcg, dycg, cg1024, cg84, baoliao, mdgw, mrds, 
         mrdld, mdbdy, jrkl, hl, hlbdy, hl17, hl18, hl818, cgbk, kb911, ds91, kdw91, hjsqn, bagua, hguaw,
