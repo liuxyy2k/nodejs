@@ -1,7 +1,14 @@
 import axios from 'axios';
 import { load } from 'cheerio';
 import crypto from 'crypto';
-import https from 'https';
+import req from '../../util/req.js';
+
+import { HttpsProxyAgent } from 'https-proxy-agent';
+// 改成你本地代理的端口
+const agent = new HttpsProxyAgent('http://127.0.0.1:7897');
+
+const UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const DEFAULT_HOST = 'https://91porna.com';
 const PORT = process.env.DEV_HTTP_PORT || 9988;
@@ -11,7 +18,7 @@ const imgCache = new Map();
 
 let host = DEFAULT_HOST;
 let headers = {
-    'User-Agent': 'Mozilla/5.0',
+    'User-Agent': UA,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9',
     Referer: `${DEFAULT_HOST}/`,
@@ -139,7 +146,7 @@ function cr(href, name) {
 }
 
 async function getHtml(url) {
-    const r = await http.get(url, { headers });
+    const r = await http.get(url, { headers});
     if (r.status !== 200) return '';
     return typeof r.data === 'string' ? r.data : String(r.data || '');
 }
@@ -334,8 +341,18 @@ async function detail(inReq, _outResp) {
         desc += $(el).text().replace(/\s+/g, ' ').trim();
     });
 
-    const [playUrl, playType] = await extractPlayUrl(videoKey, html);
-    const play = `播放$${playUrl || vidUrl}`;
+    const playUrl = `https://91porna.com/api/videos/${videoKey}/playback`;
+    const resp = await req.post(playUrl, {}, {
+        headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: vidUrl,
+            'User-Agent': UA,
+        },
+        timeout: 20000,
+    });
+    const data = resp.data || {};
+
+    const play = `播放$${data.data.streams.main}`;
 
     const vod = {
         vod_id: vidUrl,
@@ -343,7 +360,7 @@ async function detail(inReq, _outResp) {
         vod_play_from: '91porna',
         vod_play_url: play,
         vod_content: desc || title,
-        vod_remarks: playType || '',
+        vod_remarks: '',
     };
 
     const aUser = $('a[href^="/comic/index/publicvideo?"]').first();
