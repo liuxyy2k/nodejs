@@ -42,7 +42,6 @@ import taiav from "./spider/video/taiav.js";
 import hanime from "./spider/video/hanime.js";
 import hanime1 from "./spider/video/hanime1.js";
 import hanime2 from "./spider/video/hanime2.js";
-import supjav from "./spider/video/supjav.js";
 import pron91 from "./spider/video/porn91.js";
 import haose from "./spider/video/haosetv.js";
 import pronlulu from "./spider/video/pronlulu.js";
@@ -321,7 +320,7 @@ import ero from "./spider/video/ero.js";
 import tojav from "./spider/video/tojav.js";
 import javfeed from "./spider/video/javfeed.js";
 import hornjav from "./spider/video/hornjav.js";
-import supjavold from "./spider/video/supjavold.js";
+import supjav from "./spider/video/supjav.js";
 import mythav from "./spider/video/mythav.js";
 import mogu from "./spider/video/mogu.js";
 import xhy from "./spider/video/xhy.js";
@@ -398,7 +397,7 @@ export const getSpiders = async (server) => {
         // ── JAV / 日系 AV ──
         miss, missav, thisavfull, javcosmos, dsys, sevenmmtv, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javdoneNew, 
         javlus, javguru, javsiri, jur18, javneon, javmobile, javideo, javhdtoday, javhdporn, twenty4Jav, av01, av01media, ziziflix, sextb, d26cc, omgjav, javmine, javmix, javtsunami, getav, 
-        airav, javquick, juicyav, jable, jableNew, supjav, supjavblog, supjavold, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
+        airav, javquick, juicyav, jable, jableNew, supjavblog, supjav, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
         fcjav, javleak, javsaga, javmit, javtiful, avjoy, av321, javsb, memojav, popjav, javdirect, missav02, missavt, jav, baoporn, auditporn, ipornbase, t66yy, cableav, pronlulu,
         javdino, javgogogo, javhd, javhdicu, jav36, jav91wm, javday, manko, javmenu, javxx, javbunny, javfree, javfreest, goodav, ndmt, tinyav,
         dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv, javgg, hornjav, mythav, 
