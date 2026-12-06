@@ -404,12 +404,12 @@ export const getSpiders = async (server) => {
         dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv, javgg, hornjav, mythav, 
         vlxxsex, x3china, hohoj, movie, luoli, j18Tv, theporn, owoav, masexTv, ppporn, dnaav, xm, march, lxtv5, huoporn, rou233, fangsung, ero, tojav, 
         youavhub, paradisehill, avporn, dottaia, av3698, avgood, hayav, boxav, kissjav,
-        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates, av51, txvideo, aiporn91,
+        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates, av51, txvideo, 
         // ── 吃瓜 / 爆料 ──
         cg51, xigua51, cg57, aw51, bl51, hl51, sp51, ds51, cg91, cg911, dsj911, cg007, chig17, xzcg, cgw, baogua, hlcg, porncgw, bgcg, dycg, cg1024, cg84, baoliao, mdgw, mrds, 
         mrdld, mdbdy, jrkl, hl, hlbdy, hl17, hl18, hl818, cgbk, kb911, ds91, kdw91, hjsqn, bagua, hguaw,
          // ── 91 系列 ──
-        spx91, video91, sp91, sp91com, pron91, porna91, pinse, rb91, nine1tanhua, av123dsp, theporny, xiaohuangniao, pornxx91, nine1hub, ninesp,
+        spx91, video91, sp91, sp91com, pron91, porna91, pinse, rb91, nine1tanhua, av123dsp, theporny, xiaohuangniao, pornxx91, nine1hub, ninesp, aiporn91,
         // ── 国产 / 中文 ──
         wanwuai, pektino, honeypeach, seqinghub, haose, rou, avple, onlyfans18, xhongyan, porncvd, lubosp,  madou, doll, xjsp, jiujiu, xingba, miyun, hudie18, porntv, bianfu,
         wanwu, luanlunba, maomi66, gckgg, vVideos, xqxq, x887717, xyjc, aqx, uumb, uua, x3av, xcpd, ayyc, zsrenqi, bmm3, zcxh, dys18, uuzhibo, qiezi, madouai, rdd22,
