@@ -365,6 +365,7 @@ import avmates from "./spider/video/avmates.js";
 import javcosmos from "./spider/video/javcosmos.js";
 import ksou from "./spider/video/ksou.js";
 import av51 from "./spider/video/51AV.js";
+import javwow from "./spider/video/javwow.js";
 import txvideo from "./spider/video/txvideo.js";
 import aiporn91 from "./spider/video/91aiporn.js";
 import liveSource from "./spider/video/liveSource.js";
@@ -395,7 +396,7 @@ export const getSpiders = async (server) => {
         // ── 直播 ──
         liveSource, dy, dszby, bilibili, livescj, xmlive, pandaLive, chatur, stripol, sinparty, myfreecams, cms4, xnxxLive, oxax, vlives, sbjh, 
         // ── JAV / 日系 AV ──
-        miss, missav, thisavfull, javcosmos, dsys, sevenmmtv, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javdoneNew, 
+        miss, missav, thisavfull, javcosmos, dsys, sevenmmtv, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javwow, javdoneNew, 
         javlus, javguru, javsiri, jur18, javneon, javmobile, javideo, javhdtoday, javhdporn, twenty4Jav, av01, av01media, ziziflix, sextb, d26cc, omgjav, javmine, javmix, javtsunami, getav, 
         airav, javquick, juicyav, jable, jableNew, supjavblog, supjav, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
         fcjav, javleak, javsaga, javmit, javtiful, avjoy, av321, javsb, memojav, popjav, javdirect, missav02, missavt, jav, baoporn, auditporn, ipornbase, t66yy, cableav, pronlulu,
