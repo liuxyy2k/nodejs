@@ -483,7 +483,7 @@ async function proxyHandler(inReq, reply) {
 export default {
     meta: {
         key: 'yeluba',
-        name: '🌸夜撸吧',
+        name: '💋夜撸吧',
         type: 3,
     },
     api: async (fastify) => {
