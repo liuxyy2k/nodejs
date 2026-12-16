@@ -57,6 +57,15 @@ function proxySegUrl(target, referer, inReq) {
     return `${getProxyBase(inReq)}/proxy.seg?url=${encodeURIComponent(target)}&referer=${encodeURIComponent(referer)}`;
 }
 
+function localBinUrlFor(target, referer, inReq, vid) {
+    const parts = [
+        `url=${encodeURIComponent(target)}`,
+        `referer=${encodeURIComponent(referer || `${site}/${lang}`)}`,
+    ];
+    if (vid) parts.push(`vid=${encodeURIComponent(String(vid))}`);
+    return `${getProxyBase(inReq)}/local.bin?${parts.join('&')}`;
+}
+
 function fetchHeaders(url, referer = site) {
     const headers = {
         'User-Agent': UA,
@@ -211,6 +220,9 @@ async function getGeo(force = false) {
     if (data?.token_v2) {
         geoCache = data;
         geoTime = Date.now();
+    } else if (geoCache) {
+        // 刷新失败（限流等）时回退旧 geo，避免一次 429 直接把播放打挂
+        return geoCache;
     }
     return data;
 }
@@ -240,7 +252,9 @@ function fmtDuration(sec) {
     if (!n) return '';
     const h = Math.floor(n / 3600);
     const m = Math.floor((n % 3600) / 60);
-    return h ? `${h}:${String(m).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}` : `${m}:${String(n % 60).padStart(2, '0')}`;
+    return h
+        ? `${h}:${String(m).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`
+        : `${m}:${String(n % 60).padStart(2, '0')}`;
 }
 
 function toVod(v, geo) {
@@ -357,7 +371,6 @@ function rewriteMasterLikeSite(vid, masterText, accessToken) {
         }
         out.push(raw.trimEnd());
     }
-
     if (!out.some((l) => l.includes('#EXT-X-STREAM-INF')) && fallbackInf && fallbackUrl) {
         out.push(fallbackInf);
         out.push(buildManifestUrl(vid, fallbackUrl, accessToken));
@@ -472,6 +485,17 @@ function addToken(url, tok) {
     }
 }
 
+function withSegmentPath(u) {
+    try {
+        const x = new URL(u);
+        x.searchParams.set('segment_path', 'hls');
+        return x.href;
+    } catch {
+        const sep = String(u).includes('?') ? '&' : '?';
+        return `${u}${sep}segment_path=hls`;
+    }
+}
+
 function vidFromManifestUrl(url) {
     const m = String(url || '').match(/\/videos\/(\d+)\/manifest/);
     return m ? m[1] : '';
@@ -517,35 +541,38 @@ function clearPlayToken(vid) {
     if (id) tokenCache.delete(id);
 }
 
-async function buildTokenizedPlaylist(body, vid) {
-    const { accessToken: tok } = vid ? await getPlayToken(vid) : { accessToken: '' };
+async function buildTokenizedPlaylist(body, vid, inReq, referer) {
     const out = [];
     for (const line of String(body || '').split(/\r?\n/)) {
         const s = line.trim();
+        if (!s) continue;
         if (s.startsWith('#EXT-X-MAP')) {
             const m = s.match(/URI="([^"]+)"/);
-            if (m) out.push(s.replace(m[1], addToken(m[1], tok)));
+            if (m && inReq) out.push(s.replace(m[1], localBinUrlFor(m[1], referer, inReq, vid)));
             else out.push(line);
             continue;
         }
-        if (s.includes('customers.iw01.xyz') && s.includes('/map/') && !s.startsWith('#')) {
-            const mm = s.match(/\/fmp4\/[^/]+\/([^/]+)\//);
-            if (mm && vid) dvdToId.set(mm[1], String(vid));
-            out.push(addToken(s, tok));
+        if (s.startsWith('#')) {
+            out.push(line);
             continue;
         }
-        out.push(line);
+        // 分片全部走 local.bin：token 只有 1 小时，长片播到后面要能换新票
+        if (inReq) out.push(localBinUrlFor(s, referer, inReq, vid));
+        else out.push(line);
     }
     return `${out.join('\n')}\n`;
 }
 
-async function resolveLocalM3u8(targetUrl, referer) {
+async function resolveLocalM3u8(targetUrl, referer, inReq) {
     let vid = vidFromManifestUrl(targetUrl);
     let body = await fetchText(targetUrl, referer, { timeout: 25000, proxy: true });
     if (!body?.includes('#EXTM3U')) return '';
     if (body.includes('#EXT-X-STREAM-INF')) {
+        // 子列表必须带票 + segment_path=hls，否则拿回来的是无票版本（分片 302 到 promo 广告）
+        const { accessToken } = vid ? await getPlayToken(vid) : { accessToken: '' };
         let picked = false;
-        for (const sub of listBandwidthVariants(body, targetUrl)) {
+        for (const rawSub of listBandwidthVariants(body, targetUrl)) {
+            const sub = withSegmentPath(addToken(rawSub, accessToken));
             const subBody = await fetchText(sub, referer, { timeout: 25000, proxy: true });
             if (subBody?.includes('#EXTM3U')) {
                 body = subBody;
@@ -556,14 +583,14 @@ async function resolveLocalM3u8(targetUrl, referer) {
         if (!picked) return '';
     }
     if (!vid) vid = vidFromManifestUrl(targetUrl);
-    return buildTokenizedPlaylist(body, vid);
+    return buildTokenizedPlaylist(body, vid, inReq, referer);
 }
 
 async function localM3u8Handler(inReq, reply) {
     const url = String(inReq.query.url || '');
     const referer = String(inReq.query.referer || `${site}/${lang}`);
     if (!url) return reply.code(404).send('no url');
-    const out = await resolveLocalM3u8(url, referer);
+    const out = await resolveLocalM3u8(url, referer, inReq);
     if (!out.includes('#EXTM3U')) return reply.code(502).send('bad m3u8');
     return reply
         .type('application/vnd.apple.mpegurl')
@@ -586,7 +613,7 @@ async function localBinHandler(inReq, reply) {
     const url = String(inReq.query.url || '');
     const referer = String(inReq.query.referer || `${site}/${lang}`);
     if (!url) return reply.code(404).send('');
-    const vid = vidFromManifestUrl(url) || vidFromSegmentUrl(url);
+    const vid = String(inReq.query.vid || vidFromManifestUrl(url) || vidFromSegmentUrl(url) || '');
     const buf = await fetchSegmentWithToken(url, referer, vid);
     if (!buf.length || buf.length < 50) return reply.code(502).send('');
     reply.header('Access-Control-Allow-Origin', '*');
