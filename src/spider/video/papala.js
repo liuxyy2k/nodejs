@@ -516,7 +516,7 @@ async function proxyHandler(inReq, reply) {
 export default {
     meta: {
         key: 'papalah',
-        name: '🌸Papalah',
+        name: '💋Papalah',
         type: 3,
     },
     api: async (fastify) => {

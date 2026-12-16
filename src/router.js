@@ -366,9 +366,11 @@ import javcosmos from "./spider/video/javcosmos.js";
 import ksou from "./spider/video/ksou.js";
 import av51 from "./spider/video/51AV.js";
 import javwow from "./spider/video/javwow.js";
+import javmap from "./spider/video/javmap.js";
 import txvideo from "./spider/video/txvideo.js";
 import aiporn91 from "./spider/video/91aiporn.js";
-import papalah from "./spider/video/papalah.js";
+import papalah from "./spider/video/papala.js";
+import yeluba from "./spider/video/yeluba.js";
 import liveSource from "./spider/video/liveSource.js";
 import mogg from "./spider/video/mogg.js";
 import leijing from "./spider/video/leijing.js";
@@ -397,7 +399,7 @@ export const getSpiders = async (server) => {
         // ── 直播 ──
         liveSource, dy, dszby, bilibili, livescj, xmlive, pandaLive, chatur, stripol, sinparty, myfreecams, cms4, xnxxLive, oxax, vlives, sbjh, 
         // ── JAV / 日系 AV ──
-        miss, missav, thisavfull, javcosmos, dsys, sevenmmtv, javdone, javcc, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javwow, javdoneNew, 
+        miss, missav, thisavfull, javcosmos, dsys, sevenmmtv, javdone, javcc, javmap, javbar, javfeed, javshujin, javseen, javportals, javhey, javtubs, javheo, jasex, javwow, javdoneNew, 
         javlus, javguru, javsiri, jur18, javneon, javmobile, javideo, javhdtoday, javhdporn, twenty4Jav, av01, av01media, ziziflix, sextb, d26cc, omgjav, javmine, javmix, javtsunami, getav, 
         airav, javquick, juicyav, jable, jableNew, supjavblog, supjav, supjavPy, av123, javrate, bestjavporn, javxu, wumaVc, avporner,
         fcjav, javleak, javsaga, javmit, javtiful, avjoy, av321, javsb, memojav, popjav, javdirect, missav02, missavt, jav, baoporn, auditporn, ipornbase, t66yy, cableav, pronlulu,
@@ -405,7 +407,7 @@ export const getSpiders = async (server) => {
         dogav, msavx, hubff, xojav, ovo, kanav, avdb, av77, av18, avtoday, avbebe, taiav, lissav, njavtv, javgg, hornjav, mythav, 
         vlxxsex, x3china, hohoj, movie, luoli, j18Tv, theporn, owoav, masexTv, ppporn, dnaav, xm, march, lxtv5, huoporn, rou233, fangsung, ero, tojav, 
         youavhub, paradisehill, avporn, dottaia, av3698, avgood, hayav, boxav, kissjav,
-        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates, av51, txvideo,  papalah,
+        pubjav, rip17, chineseav, xmorex, openload, ikisoda, sons, xeden, papa52, seeav, tellyhd, avmates, av51, txvideo,  
         // ── 吃瓜 / 爆料 ──
         cg51, xigua51, cg57, aw51, bl51, hl51, sp51, ds51, cg91, cg911, dsj911, cg007, chig17, xzcg, cgw, baogua, hlcg, porncgw, bgcg, dycg, cg1024, cg84, baoliao, mdgw, mrds, 
         mrdld, mdbdy, jrkl, hl, hlbdy, hl17, hl18, hl818, cgbk, kb911, ds91, kdw91, hjsqn, bagua, hguaw,
@@ -416,7 +418,7 @@ export const getSpiders = async (server) => {
         wanwu, luanlunba, maomi66, gckgg, vVideos, xqxq, x887717, xyjc, aqx, uumb, uua, x3av, xcpd, ayyc, zsrenqi, bmm3, zcxh, dys18, uuzhibo, qiezi, madouai, rdd22,
         awxVideo, r3e2o, xx01, xx9, badNew, po85, quanse, motv, bzsp005, oneapi, papashipin, bh5873, yiguoduan, baokuanpk, adtv, mrcx, shunvh, gg51, yunvxinjing,
         ncxxx, jkly, huadu, ssp, isese, lyt, jptt, av591, hscka, yasetube, mitaoshipin, mitaoyuan, mitaofc2, mtw, jamtt, vilivili, mogu, xhy, xz51, hgyng, chihan, baduyingyuan, 
-        porny18, updvd, aczei, ksou,
+        porny18, updvd, aczei, ksou, yeluba, papalah,
         // ── APP ──
         tt, suiruixhs,
         // ── 音频 ──
