@@ -3,80 +3,242 @@ import { load } from 'cheerio';
 import { config } from './config.js';
 
 const site = 'https://bad.news';
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const SERVER_API = config.SERVER_API;
+const SERVER_API = (config && config.SERVER_API) || '';
+const PROXY_KEY = (config && config.PROXY_KEY) || 'mira123';
 
-// import { HttpsProxyAgent } from 'https-proxy-agent';
-// 改成你本地代理的端口
-// const agent = new HttpsProxyAgent('http://127.0.0.1:7897');
+const COMMON_HEADERS = {
+    'User-Agent': UA,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Cache-Control': 'no-cache',
+    Pragma: 'no-cache',
+    'Upgrade-Insecure-Requests': '1',
+    Referer: site + '/',
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 页面是不是被 Cloudflare 拦了（403 挑战页 / 空页） */
+function looksBlocked(html) {
+    const s = String(html || '');
+    if (s.length < 300) return true;
+    if (/Attention Required!|cf-error-details|Just a moment\.\.\.|cf-browser-verification|cf_chl_opt|Enable JavaScript and cookies to continue/i.test(s)) return true;
+    return !/<\/html>/i.test(s);
+}
+
+/** 走 SERVER_API 中转兜底（直连被拦时用） */
+async function requestViaProxy(targetUrl) {
+    if (!SERVER_API) return '';
+    try {
+        const resp = await axios.post(
+            SERVER_API,
+            { url: targetUrl, referer: site + '/', key: PROXY_KEY },
+            {
+                timeout: 60000,
+                headers: { 'Content-Type': 'application/json' },
+                validateStatus: () => true,
+            },
+        );
+        let data = resp.data;
+        if (Buffer.isBuffer(data)) data = data.toString('utf8');
+        if (typeof data === 'string') {
+            const t = data.trim();
+            if (t.startsWith('{') || t.startsWith('[')) {
+                try {
+                    const j = JSON.parse(t);
+                    if (typeof j === 'string') return j;
+                    if (j && typeof j.html === 'string') return j.html;
+                    if (j && typeof j.content === 'string') return j.content;
+                    if (j && typeof j.body === 'string') return j.body;
+                    if (j && typeof j.data === 'string') return j.data;
+                } catch {
+                    /* 不是 JSON，就当 HTML 用 */
+                }
+            }
+            return data;
+        }
+        if (data && typeof data === 'object') {
+            return data.html || data.content || data.body || data.data || '';
+        }
+    } catch {
+        /* ignore */
+    }
+    return '';
+}
 
 async function request(reqUrl) {
-    const resp = await axios.get(reqUrl, {
-        headers: { 'User-Agent': UA },
-        // httpsAgent: agent
-    });
-    return resp.data;
+    let lastErr = null;
+    for (let i = 0; i < 2; i++) {
+        try {
+            const resp = await axios.get(reqUrl, {
+                headers: { ...COMMON_HEADERS, Cookie: 'agree=true' },
+                timeout: 25000,
+                responseType: 'text',
+                transformResponse: [(d) => d],
+                maxRedirects: 5,
+                validateStatus: () => true,
+            });
+            const body = typeof resp.data === 'string' ? resp.data : String(resp.data || '');
+            if (resp.status === 200 && !looksBlocked(body)) return body;
+            lastErr = new Error('blocked ' + resp.status);
+        } catch (e) {
+            lastErr = e;
+        }
+        await sleep(300 * (i + 1));
+    }
+    const viaProxy = await requestViaProxy(reqUrl);
+    if (viaProxy && !looksBlocked(viaProxy)) return viaProxy;
+    if (viaProxy) return viaProxy;
+    throw lastErr || new Error('request failed: ' + reqUrl);
 }
 
-// async function request(targetUrl) {
-//     try {
-//         const resp = await axios.post(SERVER_API, {
-//             url: targetUrl,
-//             referer: site + '/',
-//             key: 'mira123'  // 必须加上这个，对应你 server.js 里的 AUTH_KEY
-//         }, {
-//             timeout: 60000,
-//             // 明确指定是 JSON 格式，确保宝塔那边的 express.json() 能解析
-//             headers: {
-//                 'Content-Type': 'application/json'
-//             }
-//         });
+function absUrl(u) {
+    const s = String(u || '').trim();
+    if (!s) return '';
+    if (s.startsWith('//')) return 'https:' + s;
+    if (s.startsWith('http')) return s;
+    if (s.startsWith('/')) return site + s;
+    return site + '/' + s;
+}
 
-//         // 如果服务器返回的是字符串（HTML），resp.data 就是源码
-//         return resp.data;
-//     } catch (e) {
-//         console.log('中转请求失败:', e.message);
-//         // 如果这里报错 403，就说明是 key 的问题
-//         // 如果报错 404，说明 SERVER_API 地址写错了
-//         throw e;
-//     }
-// }
+function cleanText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
+}
 
-// 解析视频列表（对应 Java 的 parseVods）
+function pickImg($el) {
+    // 卡片封面：视频 poster 最准，其次 img[data-echo]（懒加载），最后 img[src]
+    const video = $el.find('video.my-videos, video').first();
+    let pic = video.attr('poster') || '';
+    if (!pic) {
+        const img = $el.find('img[data-echo]').first();
+        pic = img.attr('data-echo') || '';
+    }
+    if (!pic) {
+        const img = $el.find('img').first();
+        pic = img.attr('data-original') || img.attr('src') || '';
+    }
+    pic = String(pic || '').trim();
+    if (/lightbox-blank|default_avatar|\/images\/no/i.test(pic)) pic = '';
+    return absUrl(pic);
+}
+
+/** 列表卡片：div.link[data-tid]（/t/{id}） */
 function parseVods($) {
     const list = [];
+    const seen = {};
     $('.link').each((_, element) => {
-        const pic = $(element).find('.my-videos').attr('poster') ||  $(element).find('.lazy').attr('data-echo') || '';
-        const url = $(element).find('a.title').attr('href') || '';
-        const name = $(element).find('a.title').text().trim() || '';
-        const time = $(element).find('.ct-time').text().trim() || '';
-        if (pic.endsWith('.gif') || !name) return;
+        const $el = $(element);
+
+        // 作品链接：a.thumbnail / a.dateline 指向 /t/{id}；a.title 现在指向作者搜索页，不能当 id 用
+        let href = $el.find('a.thumbnail').attr('href')
+            || $el.find('a.dateline[href*="/t/"]').attr('href')
+            || $el.find('a[href*="/t/"]').attr('href')
+            || '';
+        let m = String(href).match(/\/t\/(\d+)/);
+        const tid = String($el.attr('data-tid') || '').replace(/\D/g, '');
+        const id = m ? m[1] : tid;
+        if (!id) return;
+        const vodId = '/t/' + id;
+        if (seen[vodId]) return;
+        seen[vodId] = 1;
+
+        const titleEl = $el.find('h3.title a.title').first();
+        let name = cleanText(titleEl.text() || titleEl.attr('title') || '');
+        if (!name) name = cleanText($el.find('h3.title').text());
+        if (!name) return;
+
+        const pic = pickImg($el);
+        const dur = cleanText($el.find('.ct-time').text());
+        const timeEl = $el.find('a.dateline time').first();
+        const timeText = cleanText(timeEl.text() || timeEl.attr('title') || '');
+
         list.push({
-            vod_id: url,
+            vod_id: vodId,
             vod_name: name,
             vod_pic: pic,
-            vod_remarks: time,
+            vod_remarks: dur || timeText,
         });
     });
     return list;
 }
 
+/** H 动漫列表卡片：div.post-medium */
 function parseVodsDm($) {
     const list = [];
+    const seen = {};
     $('.post-medium').each((_, element) => {
-        const pic = $(element).find('.img-responsive').attr('data-echo') || '';
-        const url = $(element).find('.afterglow').attr('href') || '';
-        const name = $(element).find('.title').text().trim() || '';
-        if (pic.endsWith('.gif') || !name) return;
+        const $el = $(element);
+        const a = $el.find('a.afterglow').first();
+        let href = a.attr('href') || $el.find('a.title').attr('href') || '';
+        let m = String(href).match(/\/dm\/play\/id-(\d+)/);
+        if (!m) m = String(href).match(/\/dm\/(\d+)/);
+        if (!m) return;
+        const vodId = m[0].startsWith('/dm/') ? m[0] : '/dm/play/id-' + m[1];
+        if (seen[vodId]) return;
+        seen[vodId] = 1;
+
+        const titleEl = $el.find('a.title').first();
+        let name = cleanText(titleEl.attr('title') || titleEl.text() || '');
+        if (!name) name = cleanText($el.find('.infor').text());
+        if (!name) return;
+
+        let pic = $el.find('img[data-echo]').attr('data-echo') || '';
+        if (!pic) {
+            const img = $el.find('img').first();
+            pic = img.attr('data-original') || img.attr('src') || '';
+        }
+        if (/lightbox-blank|no\.jpg/i.test(String(pic))) pic = '';
+        const dur = cleanText($el.find('.ct-time').text());
+
         list.push({
-            vod_id: url,
+            vod_id: vodId,
             vod_name: name,
-            vod_pic: pic,
-            vod_remarks: '',
+            vod_pic: absUrl(pic),
+            vod_remarks: dur,
         });
     });
     return list;
+}
+
+/** 取真实末页，避免无限翻页 */
+function maxPage($) {
+    let max = 0;
+    $('.pagination a, .pager a, a[href*="/page-"]').each((_, el) => {
+        const href = $(el).attr('href') || '';
+        let m = href.match(/\/page-(\d+)/) || href.match(/[?&]page=(\d+)/);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            if (n > max) max = n;
+        }
+        const t = cleanText($(el).text());
+        if (/^\d+$/.test(t)) {
+            const n = parseInt(t, 10);
+            if (n > max) max = n;
+        }
+    });
+    return max;
+}
+
+function normalizeId(raw) {
+    let s = String(raw || '').trim();
+    if (Array.isArray(s)) s = String(s[0] || '');
+    if (s.includes('$')) s = s.split('$').pop().trim();
+    if (s.includes('|')) s = s.split('|')[0].trim();
+
+    const urlM = s.match(/bad\.news(\/[^\s?#]*)/i);
+    if (urlM) s = urlM[1];
+
+    let m = s.match(/\/t\/(\d+)/);
+    if (m) return { id: '/t/' + m[1], kind: 'post', num: m[1] };
+    m = s.match(/\/dm\/play\/id-(\d+)/);
+    if (m) return { id: '/dm/play/id-' + m[1], kind: 'dm', num: m[1] };
+    m = s.match(/^\/dm\/.*id-(\d+)/);
+    if (m) return { id: '/dm/play/id-' + m[1], kind: 'dm', num: m[1] };
+    if (/^\d+$/.test(s)) return { id: '/t/' + s, kind: 'post', num: s };
+    if (s.startsWith('/')) return { id: s, kind: s.startsWith('/dm') ? 'dm' : 'post', num: '' };
+    return { id: s, kind: 'post', num: '' };
 }
 
 async function init(_inReq, _outResp) {
@@ -85,105 +247,162 @@ async function init(_inReq, _outResp) {
 
 async function home(_inReq, _outResp) {
     const classes = [
-            { type_id: '/tag/porn',      type_name: '短视频' },
-            { type_id: '/tag/long-porn', type_name: '长视频' },
-            { type_id: '/av/tag/中文字幕',  type_name: '中文字幕' },
-            { type_id: '/av/uncensored/type-uncensored-leak',  type_name: '无码' },
-            { type_id: '/av/uncensored/type-heyzo',  type_name: 'HEYZO' },
-            { type_id: '/av/uncensored/type-tokyohot',  type_name: '东京热' },
-            { type_id: '/av/uncensored/type-1pondo',  type_name: '一本道' },
-            { type_id: '/av/uncensored/type-caribbeancom',  type_name: 'CARIBBEANCOM' },
-            { type_id: '/av/uncensored/type-10musume',  type_name: '10musume' },
-            { type_id: '/av/uncensored/type-gachinco',  type_name: 'gachinco' },
-            { type_id: '/av/uncensored/type-marriedslash',  type_name: '人妻斩' },
-            { type_id: '/av/type-luxu',  type_name: 'LULU ' },
-            { type_id: '/av/type-gana',  type_name: 'GNNA' },
-            { type_id: '/av/type-maan',  type_name: 'maan' },
-            { type_id: '/av/type-scute',  type_name: 'scute' },
-            { type_id: '/av/type-ara',  type_name: 'ara' },
-            { type_id: '/av/type-siro',  type_name: 'SIRO' },
-            { type_id: '/dm',            type_name: 'H动漫' },
-            { type_id: '/dm/type/q-3D',            type_name: '3D动画' },
-            { type_id: '/dm/type/q-同人',            type_name: '同人' }
+        { type_id: '/tag/porn',      type_name: '短视频' },
+        { type_id: '/tag/long-porn', type_name: '长视频' },
+        { type_id: '/av/tag/中文字幕',  type_name: '中文字幕' },
+        { type_id: '/av/uncensored/type-uncensored-leak',  type_name: '无码' },
+        { type_id: '/av/uncensored/type-heyzo',  type_name: 'HEYZO' },
+        { type_id: '/av/uncensored/type-tokyohot',  type_name: '东京热' },
+        { type_id: '/av/uncensored/type-1pondo',  type_name: '一本道' },
+        { type_id: '/av/uncensored/type-caribbeancom',  type_name: 'CARIBBEANCOM' },
+        { type_id: '/av/uncensored/type-10musume',  type_name: '10musume' },
+        { type_id: '/av/uncensored/type-gachinco',  type_name: 'gachinco' },
+        { type_id: '/av/uncensored/type-marriedslash',  type_name: '人妻斩' },
+        { type_id: '/av/type-luxu',  type_name: 'LULU ' },
+        { type_id: '/av/type-gana',  type_name: 'GNNA' },
+        { type_id: '/av/type-maan',  type_name: 'maan' },
+        { type_id: '/av/type-scute',  type_name: 'scute' },
+        { type_id: '/av/type-ara',  type_name: 'ara' },
+        { type_id: '/av/type-siro',  type_name: 'SIRO' },
+        { type_id: '/dm',            type_name: 'H动漫' },
+        { type_id: '/dm/type/q-3D',  type_name: '3D动画' },
+        { type_id: '/dm/type/q-同人', type_name: '同人' },
     ];
-    return { class: classes, filters: {} };
+
+    let list = [];
+    try {
+        const html = await request(site + '/tag/porn');
+        list = parseVods(load(html));
+    } catch {
+        list = [];
+    }
+    return { class: classes, list, filters: {} };
 }
 
 async function category(inReq, _outResp) {
-    let tid = inReq.body.id;
-    const pg = inReq.body.page || 1;
-    const url = `${site}${tid}/page-${pg}`
-    const html = await request(url);
+    const tid = String(inReq.body.id || '/tag/porn');
+    const pg = parseInt(inReq.body.page || inReq.body.pg || 1, 10) || 1;
+    const base = tid.startsWith('/') ? tid : '/' + tid;
+    const url = pg > 1 ? `${site}${base}/page-${pg}` : `${site}${base}`;
 
-    const $ = load(html);
-    let list = parseVods($);
-    if (tid.startsWith('/dm')) {
-        list = parseVodsDm($);
+    let list = [];
+    let pagecount = pg;
+    try {
+        const html = await request(url);
+        const $ = load(html);
+        list = tid.startsWith('/dm') ? parseVodsDm($) : parseVods($);
+        if (!list.length && tid.startsWith('/dm')) list = parseVods($);
+        const last = maxPage($);
+        if (last && last >= pg) pagecount = last;
+        else pagecount = list.length > 0 ? pg + 1 : pg;
+    } catch {
+        return { page: pg, pagecount: pg, limit: 20, total: 0, list: [] };
     }
+
     return {
-        page: parseInt(pg),
-        pagecount: parseInt(pg) + 1,
+        page: pg,
+        pagecount,
         limit: 20,
-        total: (parseInt(pg) + 1) * 20,
+        total: pagecount * 20,
         list,
     };
 }
 
 async function detail(inReq, _outResp) {
-    const id = inReq.body.id;
-    const url = `${site}${id}`
-    const html = await request(url);
+    const rawId = inReq.body.id;
+    const { id, kind, num } = normalizeId(rawId);
+    const url = `${site}${id}`;
+
+    let html = '';
+    try {
+        html = await request(url);
+    } catch {
+        return { list: [] };
+    }
     const $ = load(html);
-    const name =  $('meta[property="og:title"]').attr('content') || '';
-    const description =  $('meta[property="og:description"]').attr('content') || '';
-    const pic = $('meta[property="og:image"]').attr('content') || '';
-    const list = [];
-    
-    $('.link').each((_, element) => {
-        const url = $(element).find('.my-videos').attr('data-source') || '';
-        if(url) list.push(url);
-    });
-    if(list.length === 0) {
-        const url = $('.custom-video-player').find('source').attr('src')
-        if(url) list.push(url);
+
+    const name = cleanText($('meta[property="og:title"]').attr('content') || $('h1').first().text() || $('title').text());
+    const description = String($('meta[property="og:description"]').attr('content') || $('.usertext-body .md').first().text() || '').trim();
+    let pic = $('meta[property="og:image"]').attr('content') || '';
+
+    const sources = [];
+    const pushSrc = (u) => {
+        const s = String(u || '').trim();
+        if (s && /^https?:\/\//i.test(s) && sources.indexOf(s) < 0) sources.push(s);
+    };
+
+    if (kind === 'dm') {
+        $('video.my-videos, video').each((_, el) => {
+            pushSrc($(el).attr('data-source'));
+            pushSrc($(el).find('source').attr('src'));
+        });
+    } else {
+        // 只看正文里的主视频，别把「您可能感兴趣的」那些 .link 卡片里的视频算进来
+        const scopes = [
+            num ? $(`video.my-videos[data-id="${num}"]`) : null,
+            $('.usertext-body video.my-videos').first(),
+            $('.expando.usertext video.my-videos').first(),
+            $('.custom-video-player').first().find('source'),
+            $('.custom-video-player').first().find('video'),
+        ].filter(Boolean);
+        for (const node of scopes) {
+            if (!node.length) continue;
+            pushSrc(node.attr('data-source'));
+            pushSrc(node.find('source').attr('src'));
+            if (sources.length) break;
+        }
+        if (!sources.length) {
+            $('video.my-videos').each((_, el) => {
+                if ($(el).attr('data-id') === num) pushSrc($(el).attr('data-source'));
+            });
+        }
     }
-    
-    if(id.startsWith('/dm')) {
-        const url = $('.my-videos').attr('data-source')
-        if(url) list.push(url);
-    }
+
+    if (!pic && sources.length) pic = '';
+
+    if (!name && !sources.length) return { list: [] };
+
     return {
         list: [{
             vod_id: id,
             vod_name: name,
-            vod_pic: pic,
+            vod_pic: absUrl(pic),
             vod_play_from: 'badMews',
-            vod_play_url: list.map((url, i) => `第${i + 1}集$${url}`).join('#'),
-            vod_content: description
+            vod_play_url: sources.map((u, i) => `第${i + 1}集$${u}`).join('#'),
+            vod_content: description,
         }],
     };
 }
 
-
-
-
 async function play(inReq, _outResp) {
+    let url = String(inReq.body.id || '').trim();
+    if (url.includes('$')) url = url.split('$').pop().trim();
     return {
         parse: 0,
-        url: inReq.body.id,
+        url,
         header: {
-            'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36'
+            'User-Agent': UA,
+            Referer: site + '/',
         },
     };
 }
 
 async function search(inReq, _outResp) {
-    const text = encodeURIComponent(inReq.body.wd);
-    const url = `${siteUrl}/search/q-${text}/type-porn`;
-    const html = await request(url);
-    const $ = load(html);
-    const list = parseVods($);
+    const wd = String(inReq.body.wd || inReq.body.key || '').trim();
+    const pg = parseInt(inReq.body.page || inReq.body.pg || 1, 10) || 1;
+    if (!wd) return { list: [] };
+    const text = encodeURIComponent(wd);
+    const url = pg > 1 ? `${site}/search/q-${text}/type-porn/page-${pg}` : `${site}/search/q-${text}/type-porn`;
 
+    let list = [];
+    try {
+        const html = await request(url);
+        const $ = load(html);
+        list = parseVods($);
+        if (!list.length) list = parseVodsDm($);
+    } catch {
+        list = [];
+    }
     return { list };
 }
 
