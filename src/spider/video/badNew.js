@@ -241,6 +241,109 @@ function normalizeId(raw) {
     return { id: s, kind: 'post', num: '' };
 }
 
+/** 详情页里真正能播的地址（推荐卡片里的视频、图片都不算） */
+function extractSources($, num, kind) {
+    const sources = [];
+    const pushSrc = (u) => {
+        const s = String(u || '').trim();
+        if (!s || !/^https?:\/\//i.test(s)) return;
+        if (sources.indexOf(s) < 0) sources.push(s);
+    };
+    const readNode = ($node) => {
+        pushSrc($node.attr('data-source'));
+        pushSrc($node.attr('src'));
+        $node.find('source').each((_, el) => pushSrc($(el).attr('src')));
+    };
+
+    if (kind === 'dm') {
+        const scopes = [
+            num ? $(`video.my-videos[data-id="${num}"]`) : null,
+            $('video.my-videos').first(),
+            $('video').first(),
+        ];
+        for (const node of scopes) {
+            if (!node || !node.length) continue;
+            node.each((_, el) => readNode($(el)));
+            if (sources.length) break;
+        }
+        return sources;
+    }
+
+    // 正文主视频：先按 data-id 精确命中，别把「您可能感兴趣的」推荐卡片算进来
+    const scopes = [
+        num ? $(`video.my-videos[data-id="${num}"]`) : null,
+        $('.expando.usertext video.my-videos').first(),
+        $('.usertext-body video.my-videos').first(),
+        $('.custom-video-player video').first(),
+        $('.custom-video-player source').first(),
+        $('.usertext-body video').first(),
+        $('.expando video').first(),
+    ];
+    for (const node of scopes) {
+        if (!node || !node.length) continue;
+        node.each((_, el) => readNode($(el)));
+        if (sources.length) break;
+    }
+    if (!sources.length && num) {
+        $(`video.my-videos[data-id="${num}"]`).each((_, el) => pushSrc($(el).attr('data-source')));
+    }
+    return sources;
+}
+
+/** 详情页解析结果短缓存：连着点播同一部不重复抓页面 */
+const SOURCE_TTL = 5 * 60 * 1000;
+const sourceCache = new Map();
+
+async function getSourcesByPage(id, kind, num) {
+    const hit = sourceCache.get(id);
+    if (hit && Date.now() - hit.at < SOURCE_TTL && hit.sources.length) return hit.sources;
+
+    let html = '';
+    try {
+        html = await request(site + id);
+    } catch {
+        return hit ? hit.sources : [];
+    }
+    const sources = extractSources(load(html), num, kind);
+    if (sources.length) sourceCache.set(id, { at: Date.now(), sources });
+    return sources.length ? sources : (hit ? hit.sources : []);
+}
+
+/** 播放入参归一：第1集$直链 / 直链|xx / 数字id / /t/123 / 完整链接 */
+function splitPlayId(raw) {
+    let s = Array.isArray(raw) ? String(raw[0] || '') : String(raw == null ? '' : raw);
+    s = s.trim();
+    if (s.includes('$')) s = s.split('$').pop().trim();
+    if (s.includes('|')) s = s.split('|')[0].trim();
+    return s;
+}
+
+/**
+ * 播放请求头：Referer 只能用媒体自己域名的。
+ * 带上本站（bad.news）的 Referer 会被视频 CDN 直接 403，片子就播不了。
+ */
+function mediaHeaders(target) {
+    const headers = {
+        'User-Agent': UA,
+        Accept: '*/*',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    };
+    try {
+        const u = new URL(String(target || ''));
+        if (u.protocol === 'http:' || u.protocol === 'https:') headers.Referer = u.origin + '/';
+    } catch {
+        /* 不是完整地址就别带 Referer */
+    }
+    return headers;
+}
+
+function guessFormat(url) {
+    const s = String(url || '');
+    if (/\.m3u8(\?|$)/i.test(s)) return 'application/x-mpegURL';
+    if (/\.mp4(\?|$)/i.test(s)) return 'video/mp4';
+    return '';
+}
+
 async function init(_inReq, _outResp) {
     return {};
 }
@@ -325,40 +428,8 @@ async function detail(inReq, _outResp) {
     const description = String($('meta[property="og:description"]').attr('content') || $('.usertext-body .md').first().text() || '').trim();
     let pic = $('meta[property="og:image"]').attr('content') || '';
 
-    const sources = [];
-    const pushSrc = (u) => {
-        const s = String(u || '').trim();
-        if (s && /^https?:\/\//i.test(s) && sources.indexOf(s) < 0) sources.push(s);
-    };
-
-    if (kind === 'dm') {
-        $('video.my-videos, video').each((_, el) => {
-            pushSrc($(el).attr('data-source'));
-            pushSrc($(el).find('source').attr('src'));
-        });
-    } else {
-        // 只看正文里的主视频，别把「您可能感兴趣的」那些 .link 卡片里的视频算进来
-        const scopes = [
-            num ? $(`video.my-videos[data-id="${num}"]`) : null,
-            $('.usertext-body video.my-videos').first(),
-            $('.expando.usertext video.my-videos').first(),
-            $('.custom-video-player').first().find('source'),
-            $('.custom-video-player').first().find('video'),
-        ].filter(Boolean);
-        for (const node of scopes) {
-            if (!node.length) continue;
-            pushSrc(node.attr('data-source'));
-            pushSrc(node.find('source').attr('src'));
-            if (sources.length) break;
-        }
-        if (!sources.length) {
-            $('video.my-videos').each((_, el) => {
-                if ($(el).attr('data-id') === num) pushSrc($(el).attr('data-source'));
-            });
-        }
-    }
-
-    if (!pic && sources.length) pic = '';
+    const sources = extractSources($, num, kind);
+    if (sources.length) sourceCache.set(id, { at: Date.now(), sources });
 
     if (!name && !sources.length) return { list: [] };
 
@@ -375,16 +446,31 @@ async function detail(inReq, _outResp) {
 }
 
 async function play(inReq, _outResp) {
-    let url = String(inReq.body.id || '').trim();
-    if (url.includes('$')) url = url.split('$').pop().trim();
-    return {
-        parse: 0,
-        url,
-        header: {
-            'User-Agent': UA,
-            Referer: site + '/',
-        },
-    };
+    const body = inReq.body || {};
+    const raw = splitPlayId(body.id != null ? body.id : body.url);
+    if (!raw) return { parse: 0, url: '', header: mediaHeaders(''), format: '' };
+
+    const isHttp = /^https?:\/\//i.test(raw);
+    const isSitePage = isHttp
+        ? /^https?:\/\/([a-z0-9-]+\.)*bad\.news(\/|$)/i.test(raw)
+        : /^\//.test(raw) || /^\d+$/.test(raw);
+
+    // 已经是媒体直链（twitter CDN、hersav 等）：直接交给播放器，请求头按媒体域名给
+    if (isHttp && !isSitePage) {
+        return { parse: 0, url: raw, header: mediaHeaders(raw), format: guessFormat(raw) };
+    }
+
+    // 传的是作品 id / 页面地址：现场抓详情页，取出主视频直链
+    const { id, kind, num } = normalizeId(raw);
+    const sources = await getSourcesByPage(id, kind, num);
+    const first = sources[0] || '';
+    if (first) {
+        return { parse: 0, url: first, header: mediaHeaders(first), format: guessFormat(first) };
+    }
+
+    // 这一帖没有内嵌视频（外链帖），把页面交给客户端
+    const pageUrl = isHttp ? raw : site + id;
+    return { parse: 1, url: pageUrl, header: mediaHeaders(pageUrl), format: '' };
 }
 
 async function search(inReq, _outResp) {
