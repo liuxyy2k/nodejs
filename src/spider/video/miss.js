@@ -107,10 +107,108 @@ function pickActor($, meta) {
   return $row.find('a').first().text().trim() || rowValue($, $row.get(0));
 }
 
+/* ------------------------------------------------------------------
+ * 播放链路（站点现在把正式片源放在 surrit 这条 CDN 上）
+ *
+ *   详情页里藏着 `https://c.surrit.com/{uuid}/seek/_0.jpg`（JSON 里斜杠是转义的），
+ *   播放列表是 `https://c.surrit.com/{uuid}/playlist.m3u8`，
+ *   主列表里是 360p / 480p / 720p 三条子列表，子列表里是 videoN.jpeg 分片（实际是 TS）。
+ *
+ *   两个坑：
+ *   1) 旧域名 surrit.com 现在会 403（BucketPunish），统一换回 c.surrit.com；
+ *   2) CDN 的 WAF 只放行「镜像站页面发出的跨站子资源请求」，
+ *      请求头必须带 Origin + Referer(镜像站源) + Sec-Fetch-Dest/Mode/Site，
+ *      只给 UA + Referer 一律 403，表现就是地址出来了但一播就失败。
+ * ------------------------------------------------------------------ */
+
+const UUID_RE = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+
+function extractUuid(html) {
+  const plain = String(html || '').replace(/\\\//g, '/');
+  const pats = [
+    new RegExp(`surrit\\.com/(${UUID_RE})/(?:seek|playlist)`),
+    new RegExp(`surrit\\.com/(${UUID_RE})/`),
+    new RegExp(`/(${UUID_RE})/(?:360p|480p|720p|1080p)/video\\.m3u8`),
+  ];
+  for (const re of pats) {
+    const m = plain.match(re);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function playlistUrl(uuid) {
+  return `https://c.surrit.com/${uuid}/playlist.m3u8`;
+}
+
+function uuidFromPlayUrl(raw) {
+  const plain = String(raw || '').replace(/\\\//g, '/');
+  const m = plain.match(new RegExp(`surrit\\.com/(${UUID_RE})`));
+  return m ? m[1] : '';
+}
+
+function normalizePlayId(raw) {
+  let s = Array.isArray(raw) ? raw[0] : raw;
+  s = String(s == null ? '' : s).trim();
+  if (s.includes('$')) s = s.split('$').pop().trim();
+  if (s.includes('|')) s = s.split('|')[0].trim();
+  return s;
+}
+
+function playHeader() {
+  const origin = String(siteBase || DEFAULT_SITE).replace(/\/+$/, '');
+  return {
+    'User-Agent': UA,
+    Referer: `${origin}/`,
+    Origin: origin,
+    Accept: '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'cross-site',
+  };
+}
+
+async function resolvePlayTarget(raw, db) {
+  const s = normalizePlayId(raw);
+  if (!s) return '';
+
+  // 1) 已经是 surrit 的地址（播放列表 / 子列表 / 分片）：统一换到 c.surrit.com 的主列表
+  const uuid = uuidFromPlayUrl(s);
+  if (uuid) return playlistUrl(uuid);
+
+  if (/^https?:\/\//i.test(s)) {
+    if (/\.m3u8(\?|$)/i.test(s)) return s;
+    // 详情页链接
+    try {
+      const html = await request(s, db);
+      const u = extractUuid(html);
+      if (u) return playlistUrl(u);
+    } catch {
+      /* ignore */
+    }
+    return s;
+  }
+
+  // 2) 直接给 uuid
+  if (new RegExp(`^${UUID_RE}$`).test(s)) return playlistUrl(s);
+
+  // 3) 番号 / 详情路径（如 sone-123、/cn/sone-123、/dm27/cn/sone-123）
+  let path = s.replace(/^\/+/, '');
+  if (!/^cn\//.test(path) && !/^dm\d+\//.test(path)) path = `cn/${path}`;
+  try {
+    const html = await request(`${siteBase}/${path}`, db);
+    const u = extractUuid(html);
+    if (u) return playlistUrl(u);
+  } catch {
+    /* ignore */
+  }
+  return '';
+}
+
 async function init() {
   return {};
 }
-
 async function home(inReq) {
   siteBase = await getSite(inReq.server.db);
   const classes = [
@@ -224,18 +322,19 @@ async function detail(inReq) {
   const genres = pickMeta(meta, '類型', '类型');
   const maker = pickMeta(meta, '發行商', '发行商');
   const director = pickMeta(meta, '導演', '导演');
-  const match = html.match(/surrit\.com\\\/(.+?)\\\/seek\\\/_0\.jpg/);
-  const streams = [];
 
-  if (match?.[1]) {
-    const uuid = match[1];
+  // 播放列表：详情页里 surrit.com/{uuid}/seek/_0.jpg（斜杠转义）拿 uuid，
+  // 旧域名 surrit.com 会 403，播放列表统一走 c.surrit.com
+  const uuid = extractUuid(html);
+  const streams = [];
+  if (uuid) {
     streams.push({
       name: `${uuid.slice(0, 4).toUpperCase()} Master`,
-      url: `https://c.surrit.com/${uuid}/playlist.m3u8`,
+      url: playlistUrl(uuid),
     });
   }
 
-  return {
+return {
     list: [{
       vod_id: url,
       vod_name: name,
@@ -255,12 +354,26 @@ async function detail(inReq) {
 }
 
 async function play(inReq) {
+  const db = inReq?.server?.db;
+  try {
+    siteBase = await getSite(db);
+  } catch {
+    /* keep current siteBase */
+  }
+
+  const raw = inReq?.body?.id ?? inReq?.body?.flag ?? inReq?.body?.url ?? '';
+  let url = '';
+  try {
+    url = await resolvePlayTarget(raw, db);
+  } catch {
+    url = '';
+  }
+  if (!url) url = normalizePlayId(raw);
+
   return {
-    url: inReq.body.id,
-    header: {
-      'User-Agent': UA,
-      Referer: siteBase,
-    },
+    parse: 0,
+    url,
+    header: playHeader(),
   };
 }
 
