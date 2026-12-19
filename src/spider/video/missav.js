@@ -1,22 +1,28 @@
 /**
- * MissAV — workers/index.js iH（F9e / z9e / $9e / M9e / q9e）
+ * MissAV — workers EH（f7e / p7e / m7e / b7e / h7e）
+ * surrit CDN 多主机：c.surrit.com → surrit.com，master 解析最高码率直链
  */
 import { load } from 'cheerio';
 import req from '../../util/req.js';
 
-const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/604.1.14 (KHTML, like Gecko)';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0';
 const DEFAULT_SITE = 'https://missav.live';
 const KEY_SITE = '/missavSite';
 const KEY_COOKIE = '/missavCookie';
 
+const CDN_HOSTS = ['c.surrit.com', 'surrit.com'];
+const CDN_PREFERRED_TTL_MS = 30 * 60 * 1000;
 const PLAYLIST_CACHE_HIT_MS = 10 * 60 * 1000;
 const PLAYLIST_CACHE_MISS_MS = 60 * 1000;
 const PLAYLIST_CACHE_MAX = 200;
 const RETRY_DELAYS = [0, 400, 1200];
 const UPSTREAM_MAX = 8 * 1024 * 1024;
 
-/** Wc */
 let siteBase = DEFAULT_SITE;
+let cdnHost = CDN_HOSTS[0];
+let cdnHostAt = 0;
+
+const playlistCache = new Map();
 
 async function getSite(db) {
   try {
@@ -36,7 +42,6 @@ async function getCookie(db) {
   }
 }
 
-/** I9e */
 async function buildHeaders(db, extra = {}) {
   const headers = {
     'User-Agent': UA,
@@ -49,7 +54,6 @@ async function buildHeaders(db, extra = {}) {
   return headers;
 }
 
-/** O5 */
 async function request(url, db, extra = {}) {
   const headers = await buildHeaders(db, extra);
   const resp = await req.get(url, { headers });
@@ -79,7 +83,6 @@ function isRetryableStatus(status) {
   return status === 403 || status === 429 || status === 502 || status === 503 || status === 504;
 }
 
-/** jh */
 async function fetchUpstreamText(url, headers = {}, { attempts = 4, timeout = 20000 } = {}) {
   const referer = headers.Referer || headers.referer || '';
   const h = {
@@ -120,7 +123,6 @@ async function fetchUpstreamText(url, headers = {}, { attempts = 4, timeout = 20
   throw lastError || new Error(`upstream fetch failed: ${url}`);
 }
 
-/** R5 */
 function pickHighestVariant(masterText, baseUrl) {
   if (!masterText || typeof masterText !== 'string' || !masterText.includes('#EXT-X-STREAM-INF')) {
     return null;
@@ -163,22 +165,19 @@ function pickHighestVariant(masterText, baseUrl) {
   return best;
 }
 
-/** D9e / kh */
-const playlistCache = new Map();
-
-function getCachedPlaylist(url) {
-  const entry = playlistCache.get(url);
+function getCachedStream(uuid) {
+  const entry = playlistCache.get(uuid);
   if (!entry) return undefined;
   const ttl = entry.value ? PLAYLIST_CACHE_HIT_MS : PLAYLIST_CACHE_MISS_MS;
   if (Date.now() - entry.at > ttl) {
-    playlistCache.delete(url);
+    playlistCache.delete(uuid);
     return undefined;
   }
   return entry.value;
 }
 
-function setCachedPlaylist(url, value) {
-  playlistCache.set(url, { value, at: Date.now() });
+function setCachedStream(uuid, value) {
+  playlistCache.set(uuid, { value, at: Date.now() });
   while (playlistCache.size > PLAYLIST_CACHE_MAX) {
     const first = playlistCache.keys().next().value;
     if (first === undefined) break;
@@ -186,7 +185,6 @@ function setCachedPlaylist(url, value) {
   }
 }
 
-/** L9e */
 function pageOrigin(pageUrl) {
   try {
     const t = new URL(String(pageUrl));
@@ -195,40 +193,61 @@ function pageOrigin(pageUrl) {
   return siteBase;
 }
 
-/** B9e */
+function playlistUrl(uuid, host) {
+  return `https://${host || cdnHost}/${uuid}/playlist.m3u8`;
+}
+
+function setPreferredCdn(host) {
+  const next = host || CDN_HOSTS[0];
+  if (next && next !== cdnHost) {
+    console.log(`[missav] CDN 主机切换 ${cdnHost} -> ${next}`);
+  }
+  cdnHost = next;
+  cdnHostAt = Date.now();
+}
+
+function cdnHostOrder() {
+  const preferred = Date.now() - cdnHostAt < CDN_PREFERRED_TTL_MS ? cdnHost : CDN_HOSTS[0];
+  return [preferred, ...CDN_HOSTS.filter((h) => h !== preferred)];
+}
+
 async function resolveBestStream(uuid, refererOrigin) {
-  const playlistUrl = `https://surrit.com/${uuid}/playlist.m3u8`;
-  const cached = getCachedPlaylist(playlistUrl);
+  const cached = getCachedStream(uuid);
   if (cached !== undefined) return cached;
 
-  try {
-    const resp = await fetchUpstreamText(
-      playlistUrl,
-      { Referer: refererOrigin || siteBase },
-      { attempts: 2, timeout: 6000 },
-    );
-    if (resp.status !== 200 && resp.status !== 206) {
-      setCachedPlaylist(playlistUrl, null);
-      return null;
+  for (const host of cdnHostOrder()) {
+    const masterUrl = playlistUrl(uuid, host);
+    try {
+      const resp = await fetchUpstreamText(
+        masterUrl,
+        { Referer: refererOrigin || siteBase },
+        { attempts: 2, timeout: 6000 },
+      );
+      if (resp.status !== 200 && resp.status !== 206) continue;
+      if (!resp.text || !resp.text.includes('#EXTM3U')) continue;
+
+      setPreferredCdn(host);
+      const variant = pickHighestVariant(resp.text, masterUrl);
+      if (!variant) {
+        const fallback = { url: masterUrl, name: 'Master' };
+        setCachedStream(uuid, fallback);
+        return fallback;
+      }
+      const name = variant.height
+        ? `${variant.height}p`
+        : variant.bandwidth
+          ? `${Math.round(variant.bandwidth / 1e6)}M`
+          : 'Highest';
+      const result = { url: variant.url, name };
+      setCachedStream(uuid, result);
+      return result;
+    } catch (err) {
+      console.warn(`[missav] ${host} master 拉取失败: ${err.message}`);
     }
-    const variant = pickHighestVariant(resp.text, playlistUrl);
-    if (!variant) {
-      setCachedPlaylist(playlistUrl, null);
-      return null;
-    }
-    const name = variant.height
-      ? `${variant.height}p`
-      : variant.bandwidth
-        ? `${Math.round(variant.bandwidth / 1e6)}M`
-        : 'Highest';
-    const result = { url: variant.url, name };
-    setCachedPlaylist(playlistUrl, result);
-    return result;
-  } catch (err) {
-    setCachedPlaylist(playlistUrl, null);
-    console.warn(`[missav] master 拉取失败，回退 master: ${err.message}`);
-    return null;
   }
+
+  setCachedStream(uuid, null);
+  return null;
 }
 
 function parseList(html) {
@@ -250,7 +269,6 @@ async function init() {
   return {};
 }
 
-/** F9e */
 async function home(inReq) {
   siteBase = await getSite(inReq.server.db);
   const classes = [
@@ -315,7 +333,6 @@ async function home(inReq) {
   return { class: classes, filters };
 }
 
-/** z9e */
 async function category(inReq) {
   let id = inReq.body.id;
   const filters = inReq.body.filters || {};
@@ -343,7 +360,6 @@ async function category(inReq) {
   };
 }
 
-/** $9e */
 async function detail(inReq) {
   const pageUrl = inReq.body.id;
   const html = await request(pageUrl, inReq.server.db);
@@ -352,14 +368,13 @@ async function detail(inReq) {
 
   if (match?.[1]) {
     const uuid = match[1];
-    const playlistUrl = `https://surrit.com/${uuid}/playlist.m3u8`;
     const best = await resolveBestStream(uuid, pageOrigin(pageUrl));
     if (best) {
       streams.push({ name: best.name, url: best.url });
     } else {
       streams.push({
         name: `${uuid.slice(0, 4).toUpperCase()} Master`,
-        url: playlistUrl,
+        url: playlistUrl(uuid),
       });
     }
   }
@@ -375,8 +390,8 @@ async function detail(inReq) {
   };
 }
 
-/** M9e */
 async function play(inReq) {
+  siteBase = await getSite(inReq.server.db);
   return {
     url: inReq.body.id,
     header: {
@@ -386,7 +401,6 @@ async function play(inReq) {
   };
 }
 
-/** q9e */
 async function search(inReq) {
   let page = inReq.body.page || 1;
   if (page === 0) page = 1;
