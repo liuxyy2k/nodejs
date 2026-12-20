@@ -16,6 +16,9 @@ const PLAYER_HEADERS = {
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
     Referer: `${site}/`,
+    'Sec-Fetch-Dest': 'iframe',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'cross-site',
 };
 
 /* ---------- 工具 ---------- */
@@ -41,7 +44,6 @@ function decodeAny(str) {
     return b64d(raw.replace(/\+/g, '-').replace(/\//g, '_'));
 }
 
-
 function proxyBase(req) {
     const prefix = String(req?.server?.prefix || '/spider/xeden/3').replace(/\/+$/, '');
     let host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
@@ -54,7 +56,7 @@ function proxyBase(req) {
             return null;
         }
     })();
-    const port = req?.socket?.localPort || addr?.port || 0;
+    const port = req?.socket?.localPort ?? addr?.port ?? 0;
     if (!host) host = port ? `127.0.0.1:${port}` : '127.0.0.1:9978';
     // 反向代理可能不带端口，补上真正监听的端口（80/443 保持原样）
     if (port && port !== 80 && port !== 443 && !host.includes(':')) host = `${host}:${port}`;
@@ -145,7 +147,8 @@ async function apiGet(path, params) {
     throw lastError;
 }
 
-/* ---------- 播放页解析（upload18 / helvid） ---------- */
+/* ---------- 播放页解析（站点自己的页面 / 托管方播放器） ---------- */
+
 /** 从播放页 HTML 里取出 window.PLAYER_CONFIG（json） */
 function extractPlayerConfig(html) {
     const at = html.indexOf('window.PLAYER_CONFIG');
@@ -175,14 +178,72 @@ async function readPlayerConfig(pageUrl) {
     return extractPlayerConfig(buf.toString('utf8'));
 }
 
-/** 播放页 -> 真正的 m3u8（签名直链） */
-async function resolveHls(embedUrl, slug) {
-    const pageUrl = /^https?:\/\//i.test(embedUrl || '') ? embedUrl : `${site}/embed/${encodeURIComponent(slug || '')}`;
+/** 站点自己的播放页：播放器只在这个页面语境里才会出流 */
+function watchUrl(slug) {
+    return `${site}/video/${encodeURIComponent(slug)}`;
+}
+
+/** 从各种入参里抠出 slug（详情页 / 嵌入页 / play/index/xxx / 纯 slug） */
+function slugFromAny(input) {
+    const raw = String(input || '').trim();
+    if (!raw) return '';
+    let pathname = '';
+    let querySlug = '';
     try {
-        const cfg = await readPlayerConfig(pageUrl);
-        if (cfg?.m3u8) return { pageUrl, m3u8: cfg.m3u8 };
+        const u = new URL(raw, site);
+        pathname = u.pathname || '';
+        querySlug = u.searchParams.get('slug') || u.searchParams.get('id') || '';
     } catch {
-        /* 交给上层回退 iframe */
+        pathname = raw;
+    }
+    const m = pathname.match(/\/(?:video|embed)\/([^/?#]+)/i)
+        || pathname.match(/\/play\/(?:index\/)?([^/?#]+)/i);
+    if (m && m[1]) {
+        try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+    }
+    if (querySlug) return querySlug;
+    if (/^[A-Za-z0-9._-]+$/.test(raw)) return raw;
+    return '';
+}
+
+/** slug -> 站点给的嵌入地址（混淆串解开） */
+async function embedUrlOf(slug) {
+    try {
+        const st = await apiGet(`/api/videos/${encodeURIComponent(slug)}/stream`);
+        const url = deobfuscate(st?.embedUrl) || deobfuscate(st?.streamUrl)
+            || deobfuscate(st?.video?.embedUrl) || deobfuscate(st?.data?.embedUrl);
+        if (url) return url;
+    } catch {
+        /* 走默认嵌入页 */
+    }
+    return `${site}/embed/${encodeURIComponent(slug)}`;
+}
+
+/**
+ * 播放页 -> 真正的 m3u8。
+ * 现在站点把播放器托管出去了：页面里只挂了一层带签名的 iframe（id="u18f"），
+ * 配置（window.PLAYER_CONFIG）搬到那层里面，所以这里要顺着 iframe 再读一次。
+ */
+async function resolveHls(embedUrl, slug) {
+    const pageUrl = /^https?:\/\//i.test(embedUrl || '')
+        ? embedUrl
+        : `${site}/embed/${encodeURIComponent(slug || '')}`;
+    try {
+        const { buf } = await upstreamGet(pageUrl, PLAYER_HEADERS, 20000);
+        const html = buf.toString('utf8');
+
+        const direct = extractPlayerConfig(html);
+        if (direct && direct.m3u8) return { pageUrl, m3u8: direct.m3u8 };
+
+        const m = html.match(/<iframe[^>]*id=["']u18f["'][^>]*src=["']([^"']+)["']/i)
+            || html.match(/<iframe[^>]*src=["']([^"']+)["'][^>]*id=["']u18f["']/i);
+        if (m && m[1]) {
+            const innerUrl = new URL(m[1].replace(/&amp;/g, '&').trim(), pageUrl).href;
+            const cfg = await readPlayerConfig(innerUrl);
+            if (cfg && cfg.m3u8) return { pageUrl: innerUrl, m3u8: cfg.m3u8 };
+        }
+    } catch {
+        /* 交给上层回退到站点播放页 */
     }
     return { pageUrl, m3u8: '' };
 }
@@ -197,9 +258,9 @@ async function hlsAlive(url, referer) {
         const r = await fetch(url, {
             headers: {
                 'User-Agent': UA,
-                'Referer': referer || `${site}/`,
-                'Accept': '*/*',
-                'Range': 'bytes=0-2048',
+                Referer: referer || `${site}/`,
+                Accept: '*/*',
+                Range: 'bytes=0-2048',
             },
             signal: AbortSignal.timeout(8000),
         });
@@ -220,7 +281,10 @@ async function resolveHlsCached(pageUrl, slug, force = false) {
 
     hlsCache.delete(key);
     let fresh = { m3u8: '', pageUrl: pageUrl || '' };
-    try { fresh = await resolveHls(pageUrl, slug); } catch { /* ignore */ }
+    try {
+        const embed = pageUrl || (await embedUrlOf(slug));
+        fresh = await resolveHls(embed, slug);
+    } catch { /* ignore */ }
 
     if (fresh && fresh.m3u8) {
         const item = { m3u8: fresh.m3u8, pageUrl: fresh.pageUrl || pageUrl || '', at: Date.now() };
@@ -236,7 +300,6 @@ function proxyUrlFor(inReq, ext, upUrl, pageUrl) {
     const qs = new URLSearchParams({ u: b64e(upUrl), p: b64e(pageUrl || '') }).toString();
     return `${base}${PROXY_PREFIX}.${ext}?${qs}`;
 }
-
 
 /* ---------- 代理：上游流请求 ---------- */
 function upstreamHeaders(target, pageUrl) {
@@ -345,7 +408,7 @@ async function refreshUpstream(target, pageUrl) {
     } catch {
         return '';
     }
-    if (!cfg?.m3u8) return '';
+    if (!cfg || !cfg.m3u8) return '';
     let want = '';
     try {
         want = new URL(target).pathname;
@@ -353,7 +416,6 @@ async function refreshUpstream(target, pageUrl) {
         return '';
     }
     if (new URL(cfg.m3u8).pathname === want) return cfg.m3u8;
-
     let master;
     try {
         master = (await fetchUpstream(cfg.m3u8, pageUrl)).buf.toString('utf8');
@@ -461,7 +523,6 @@ async function proxyStream(req, reply) {
 
     return reply.send(Buffer.from(await r.arrayBuffer()));
 }
-
 
 /* ---------- vods 映射 ---------- */
 function mapVod(v) {
@@ -582,7 +643,6 @@ async function category(inReq, _outResp) {
 async function detail(inReq, _outResp) {
     const id = String(inReq?.body?.id || '').trim();
     if (!id) return { list: [] };
-
     let video = null;
     let stream = null;
     try {
@@ -612,14 +672,15 @@ async function detail(inReq, _outResp) {
     }
 
     const embed = deobfuscate(stream?.embedUrl) || deobfuscate(stream?.streamUrl) || `${site}/embed/${encodeURIComponent(id)}`;
-    let playUrl = embed;
+    // 默认交给站点自己的播放页：播放器只有在那个页面的语境里才会出流
+    let playUrl = watchUrl(id);
     try {
         const hls = await resolveHlsCached(embed, id);
-        if (hls.m3u8) {
+        if (hls && hls.m3u8) {
             playUrl = `${proxyBase(inReq)}${PROXY_PREFIX}.m3u8?u=${b64e(hls.m3u8)}&p=${b64e(hls.pageUrl)}`;
         }
     } catch {
-        /* 回退原始 embed 地址 */
+        /* 回退站点播放页 */
     }
 
     const actors = Array.isArray(video?.performerDetails) ? video.performerDetails.map((p) => p?.name).filter(Boolean).join(',') : '';
@@ -658,40 +719,33 @@ async function play(inReq, _outResp) {
         return { parse: 0, url: target, header };
     }
 
-    /* 传 slug：现场换播放页 */
-    if (!/^https?:\/\//i.test(target)) {
-        try {
-            const st = await apiGet(`/api/videos/${encodeURIComponent(target)}/stream`);
-            target =
-                deobfuscate(st?.embedUrl) ||
-                deobfuscate(st?.streamUrl) ||
-                deobfuscate(st?.video?.embedUrl) ||
-                deobfuscate(st?.data?.embedUrl) ||
-                `${site}/embed/${encodeURIComponent(target)}`;
-        } catch {
-            target = `${site}/embed/${encodeURIComponent(target)}`;
-        }
-    }
-
     /* 直链 m3u8 先验活 */
     if (/\.m3u8(\?|$)/i.test(target) && (await hlsAlive(target))) {
         return { parse: 0, url: target, header };
     }
 
-    const slugFromUrl =
-        (target.match(/\/(?:play|embed|v|video)\/(?:index\/)?([^/?#]+)/i) || [])[1] || '';
+    const slug = slugFromAny(target);
 
-    /* 两轮：第二轮强制跳过缓存 */
-    for (let attempt = 0; attempt < 2; attempt++) {
-        const hls = await resolveHlsCached(target, slugFromUrl, attempt > 0);
-        if (hls && hls.m3u8) {
-            return { parse: 0, url: proxyUrlFor(inReq, 'm3u8', hls.m3u8, hls.pageUrl), header };
+    if (slug) {
+        /* 先在服务端试一次能不能直接拿到 m3u8（站点改回直链时自动生效） */
+        try {
+            const hls = await resolveHlsCached('', slug);
+            if (hls && hls.m3u8) {
+                return {
+                    parse: 0,
+                    url: proxyUrlFor(inReq, 'm3u8', hls.m3u8, hls.pageUrl),
+                    header: { 'User-Agent': UA, Referer: hls.pageUrl || `${site}/` },
+                };
+            }
+        } catch {
+            /* 走播放页 */
         }
+        /* 拿不到直链：把站点自己的播放页交给客户端打开（播放器只认 xeden 页面的 referer） */
+        return { parse: 1, url: watchUrl(slug), header };
     }
 
     return { parse: 1, url: target, header };
 }
-
 
 async function search(inReq, _outResp) {
     const wd = String(inReq?.body?.wd || '').trim();
@@ -723,7 +777,7 @@ async function search(inReq, _outResp) {
 export default {
     meta: {
         key: 'xeden',
-        name: '🔞XEDEN',
+        name: '🌸XEDEN',
         type: 3,
     },
     api: async (fastify) => {
@@ -739,6 +793,5 @@ export default {
             fastify.get(`${PROXY_PREFIX}.${ext}`, proxyStream);
             fastify.get(`${PROXY_PREFIX}/${ext}`, proxyStream);
         }
-        
     },
 };
