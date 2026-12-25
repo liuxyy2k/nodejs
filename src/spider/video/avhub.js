@@ -4,8 +4,8 @@ import { Readable } from 'node:stream';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
-/* 主站 + 备用域名 */
-const SITE_HOSTS = ['https://abroad.qulmora.cc', 'https://avhub360.com'];
+/* 主站 + 备用域名（abroad.qulmora.cc 已 301 到 norzavi.cc，放最后兜底） */
+const SITE_HOSTS = ['https://avhub360.com', 'https://norzavi.cc', 'https://abroad.qulmora.cc'];
 const site = SITE_HOSTS[0];
 
 /* 本插件代理前缀（挂在框架的 /spider/avhub/3 下面） */
@@ -70,6 +70,11 @@ function proxyBase(req) {
     return `${proto}://${host}${prefix}`;
 }
 
+function proxyUrlFor(inReq, ext, upUrl, slug) {
+    const base = proxyBase(inReq);
+    return `${base}${PROXY_PREFIX}.${ext}?u=${b64e(upUrl)}&s=${b64e(slug)}`;
+}
+
 /* ------------------------------------------------------------------ */
 /* 页面抓取                                                            */
 /* ------------------------------------------------------------------ */
@@ -99,7 +104,7 @@ async function fetchHtml(path) {
 /* 列表 / 详情 解析                                                    */
 /* ------------------------------------------------------------------ */
 
-function parseCards(html) {
+function parseCards(html, inReq) {
     const $ = load(html);
     const out = [];
     const seen = new Set();
@@ -132,10 +137,13 @@ function parseCards(html) {
 
         const remark = ($el.find('.absolute-bottom-right .label').first().text() || '').trim();
 
+        /* 封面走本机代理：客户端连不上图床域名也能出图 */
+        const picAbs = absUrl(pic);
+
         out.push({
             vod_id: slug,
             vod_name: name,
-            vod_pic: absUrl(pic),
+            vod_pic: picAbs ? proxyUrlFor(inReq, 'jpg', picAbs, slug) : '',
             vod_remarks: remark,
         });
     });
@@ -156,7 +164,7 @@ function pageCountFrom($, current) {
     if (max <= current) {
         const hasNext = $('.pagination a').toArray().some((el) => {
             const href = $(el).attr('href') || '';
-            return new RegExp(`/(?:${current + 1})\\/?$`).test(href);
+            return new RegExp(`(?:${current + 1})\\/?$`).test(href);
         });
         if (hasNext) max = current + 1;
     }
@@ -208,7 +216,7 @@ function isoDurationToClock(iso) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 播放：/media/<slug> -> 302 -> 带签名的 m3u8                           */
+/* 播放：/media/<slug> -> 302 -> 带签名的 m3u8                          */
 /* ------------------------------------------------------------------ */
 
 const playCache = new Map(); // slug -> { m3u8, at }
@@ -220,29 +228,47 @@ async function resolveMediaUrl(slug, force = false) {
     if (!force && hit && Date.now() - hit.at < 8 * 60 * 1000) return hit.m3u8;
 
     for (const host of SITE_HOSTS) {
-        try {
-            const res = await axios.get(`${host}/media/${encodeURIComponent(key)}`, {
-                timeout: 20000,
-                maxRedirects: 0,
-                validateStatus: () => true,
-                responseType: 'text',
-                transformResponse: [(d) => d],
-                headers: { ...BASE_HEADERS, Referer: `${host}/videos/${key}` },
-            });
+        let url = `${host}/media/${encodeURIComponent(key)}`;
+        for (let hop = 0; hop < 5; hop++) {
+            let res;
+            try {
+                res = await axios.get(url, {
+                    timeout: 20000,
+                    maxRedirects: 0,
+                    validateStatus: () => true,
+                    responseType: 'text',
+                    transformResponse: [(d) => d],
+                    headers: { ...BASE_HEADERS, Referer: `${host}/videos/${key}` },
+                });
+            } catch {
+                break;
+            }
+
             const loc = res.headers?.location || res.headers?.Location || '';
             if (res.status >= 300 && res.status < 400 && loc) {
-                const m3u8 = new URL(String(loc), host).href;
-                playCache.set(key, { m3u8, at: Date.now() });
-                return m3u8;
+                let next = '';
+                try {
+                    next = new URL(String(loc), url).href;
+                } catch {
+                    break;
+                }
+                url = next;
+                if (/\.m3u8(\?|$)/i.test(url)) {
+                    playCache.set(key, { m3u8: url, at: Date.now() });
+                    return url;
+                }
+                continue;
             }
-            /* 不重定向、直接吐 m3u8 的情况 */
-            if (res.status === 200 && typeof res.data === 'string' && res.data.includes('#EXTM3U')) {
-                const m3u8 = `${host}/media/${encodeURIComponent(key)}`;
-                playCache.set(key, { m3u8, at: Date.now() });
-                return m3u8;
+
+            if (res.status === 200) {
+                const ct = String(res.headers?.['content-type'] || '');
+                const body = typeof res.data === 'string' ? res.data : '';
+                if (/mpegurl/i.test(ct) || body.includes('#EXTM3U')) {
+                    playCache.set(key, { m3u8: url, at: Date.now() });
+                    return url;
+                }
             }
-        } catch {
-            /* 换下一个域名 */
+            break;
         }
     }
     return '';
@@ -338,11 +364,6 @@ function rewriteM3u8(text, m3u8Url, slug, base) {
         .join('\n');
 }
 
-function proxyUrlFor(inReq, ext, upUrl, slug) {
-    const base = proxyBase(inReq);
-    return `${base}${PROXY_PREFIX}.${ext}?u=${b64e(upUrl)}&s=${b64e(slug)}`;
-}
-
 /* ------------------------------------------------------------------ */
 /* 代理路由                                                            */
 /* ------------------------------------------------------------------ */
@@ -353,14 +374,23 @@ async function proxyStream(req, reply) {
     if (!upUrl) return reply.code(400).send('');
 
     const range = req.headers?.range || '';
+    const ext = extOf(upUrl);
+    const isImage = /^(jpg|png)$/i.test(ext);
+    let referer = `${site}/`;
+    try {
+        referer = `${new URL(upUrl).origin}/`;
+    } catch {
+        /* 用默认 */
+    }
+
     let r = null;
     try {
-        r = await fetchUpstream(upUrl, range, `${site}/`);
+        r = await fetchUpstream(upUrl, range, referer);
     } catch {
         return reply.code(502).send('');
     }
 
-    if (r.status === 403 || r.status === 401 || r.status === 410) {
+    if (!isImage && (r.status === 403 || r.status === 401 || r.status === 410)) {
         const fresh = await refreshUrl(upUrl, slug);
         if (fresh) {
             try {
@@ -371,21 +401,35 @@ async function proxyStream(req, reply) {
         }
     }
 
+    if (r.status >= 400) return reply.code(r.status).send('');
+
     const ct = String(r.headers.get('content-type') || '');
-    const isM3u8 = /mpegurl/i.test(ct) || /\.(m3u8|txt)(\?|$)/i.test(upUrl);
+    const looksM3u8 =
+        /mpegurl/i.test(ct) ||
+        /\.(m3u8|txt)(\?|$)/i.test(upUrl) ||
+        /^text\/plain/i.test(ct);
 
     reply.code(r.status);
     reply.header('access-control-allow-origin', '*');
-    reply.header('cache-control', 'no-store');
 
-    if (isM3u8) {
+    if (looksM3u8) {
         const text = await r.text();
-        if (!text.includes('#EXTM3U')) return reply.code(502).send('');
-        reply.header('content-type', 'application/vnd.apple.mpegurl');
-        return reply.send(rewriteM3u8(text, upUrl, slug, proxyBase(req)));
+        if (text.includes('#EXTM3U')) {
+            reply.header('cache-control', 'no-store');
+            reply.header('content-type', 'application/vnd.apple.mpegurl');
+            return reply.send(rewriteM3u8(text, upUrl, slug, proxyBase(req)));
+        }
+        if (/\.(m3u8|txt)(\?|$)/i.test(upUrl) || /mpegurl/i.test(ct)) {
+            return reply.code(502).send('');
+        }
+        /* text/plain 但不是清单，原样返回 */
+        reply.header('cache-control', 'no-store');
+        reply.header('content-type', ct || 'text/plain');
+        return reply.send(text);
     }
 
     if (ct) reply.header('content-type', ct);
+    reply.header('cache-control', isImage ? 'public, max-age=3600' : 'no-store');
     const cr = r.headers.get('content-range');
     if (cr) reply.header('content-range', cr);
     const ar = r.headers.get('accept-ranges');
@@ -411,7 +455,7 @@ async function init(_inReq, _outResp) {
     return {};
 }
 
-async function home(_inReq, _outResp) {
+async function home(inReq, _outResp) {
     const classes = [
         { type_id: 'new', type_name: '最近更新' },
         { type_id: 'popular_today', type_name: '今日热门' },
@@ -440,7 +484,7 @@ async function home(_inReq, _outResp) {
 
     let list = [];
     try {
-        list = parseCards(await fetchHtml('/'));
+        list = parseCards(await fetchHtml('/'), inReq);
     } catch {
         list = [];
     }
@@ -478,7 +522,7 @@ async function category(inReq, _outResp) {
     }
 
     const $ = load(html);
-    const list = parseCards(html);
+    const list = parseCards(html, inReq);
     const pagecount = pageCountFrom($, page);
 
     return { page, pagecount, limit: list.length, total: pagecount, list };
@@ -520,7 +564,8 @@ async function detail(inReq, _outResp) {
     const poster =
         $('video#player').attr('poster') ||
         String(ld.thumbnailUrl || '') ||
-        String($('meta[property="og:image"]').attr('content') || '');
+        String($('meta[property="og:image"]').attr('content') || '') ||
+        '';
 
     const code = meta['番号'] || '';
     const actresses = (meta['女优_links'] || []).join(',');
@@ -556,13 +601,14 @@ async function detail(inReq, _outResp) {
         .join('\n');
 
     const playUrl = `${site}/media/${encodeURIComponent(id)}`;
+    const posterAbs = absUrl(poster);
 
     return {
         list: [
             {
                 vod_id: id,
                 vod_name: title,
-                vod_pic: absUrl(poster),
+                vod_pic: posterAbs ? proxyUrlFor(inReq, 'jpg', posterAbs, id) : '',
                 vod_year: year,
                 vod_area: '日本',
                 vod_lang: '日语',
@@ -602,6 +648,8 @@ async function play(inReq, _outResp) {
         if (m3u8) {
             return { parse: 0, url: proxyUrlFor(inReq, 'm3u8', m3u8, slug), header };
         }
+        /* 站点这边源失效（404/没清单）时退回详情页，交客户端开网页播 */
+        return { parse: 1, url: `${site}/videos/${encodeURIComponent(slug)}`, header };
     }
 
     /* 直接给了个 m3u8 地址也能兜住 */
@@ -628,7 +676,7 @@ async function search(inReq, _outResp) {
     }
 
     const $ = load(html);
-    const list = parseCards(html);
+    const list = parseCards(html, inReq);
     const pagecount = pageCountFrom($, page);
 
     return { page, pagecount, limit: list.length, total: pagecount, list };
