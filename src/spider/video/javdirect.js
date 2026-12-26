@@ -11,9 +11,12 @@ const PACKED_EVAL_RE = new RegExp(
 const DETAIL_PACKER_RE = /eval\(function\(p,a,c,k,e,d\)[\s\S]+?\.split\('\|'\),0,\{\}\)\)/;
 
 const LINE_NAMES = {
+  'embedorigin.cc': 'SO',
+  'vsembed.com': 'VS',
+  'lplaygo.com': 'LU',
+  'streamtape.com': 'ST',
   'iplayerhls.com': 'HG',
   'minochinos.com': 'EV',
-  'streamtape.com': 'ST',
 };
 
 async function request(url, referer = SITE + '/') {
@@ -64,6 +67,22 @@ function unpackDetailScript(html) {
   }
 }
 
+// 把页面里所有 eval(function(p,a,c,k,e,d){...}(...)) 之外对播放有用的脚本都解出来
+function unpackAllScripts(html) {
+  const src = String(html || '');
+  const out = [];
+  const marker = 'eval(function(p,a,c,k,e,d)';
+  let from = 0;
+  while (true) {
+    const idx = src.indexOf(marker, from);
+    if (idx < 0) break;
+    from = idx + marker.length;
+    const unpacked = unpackPacker(src.slice(idx, idx + 40000));
+    if (unpacked && !out.includes(unpacked)) out.push(unpacked);
+  }
+  return out;
+}
+
 function lineName(url) {
   try {
     const host = new URL(url).hostname.replace(/^www\./, '');
@@ -82,6 +101,13 @@ function extractEmbeds(unpacked) {
 
 function extractStreamUrl(unpacked) {
   if (!unpacked) return '';
+  // jwplayer: sources:[{file:"https://....m3u8"}]
+  const src = unpacked.match(/sources\s*:\s*\[\s*\{[^\}]*?file\s*:\s*["']([^"']+)["']/);
+  if (src?.[1]) return src[1];
+  // 任意位置出现的 m3u8 字面量
+  const anyM3u8 = unpacked.match(/["'](https?:\/\/[^"']+?\.m3u8[^"']*)["']/);
+  if (anyM3u8?.[1]) return anyM3u8[1];
+  // 老结构：hls4 / hls3 / hls2
   for (const key of ['hls4', 'hls3', 'hls2']) {
     const m = unpacked.match(new RegExp(`["']${key}["']\\s*:\\s*["']([^"']+)["']`));
     if (m?.[1]) return m[1];
@@ -138,7 +164,14 @@ async function pickBestM3u8(m3u8, referer) {
       const line = lines[i];
       if (!line.includes('#EXT-X-STREAM-INF')) continue;
       const m = line.match(/RESOLUTION=\d+x(\d+)/);
-      const streamUrl = lines[i + 1]?.trim();
+      let streamUrl = '';
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j].trim();
+        if (!next) continue;
+        if (next.startsWith('#')) break;
+        streamUrl = next;
+        break;
+      }
       if (!streamUrl) continue;
       const height = m ? parseInt(m[1], 10) : 0;
       if (height >= pick.height) {
@@ -146,9 +179,7 @@ async function pickBestM3u8(m3u8, referer) {
       }
     }
     if (pick.url) {
-      best = pick.url.startsWith('http')
-        ? pick.url
-        : m3u8.replace(/[^/?#]+\.(?:m3u8|txt)(\?.*)?$/, pick.url);
+      best = new URL(pick.url, m3u8).toString();
     }
   } catch {}
   return best;
@@ -176,6 +207,119 @@ async function resolveStreamtape(embedUrl) {
     if (mp4) return { parse: 0, url: mp4 };
   } catch {}
   return { parse: 1, url: embedUrl };
+}
+
+// ---- embedorigin.cc (SO) ----
+// 页面里的 <script id="so-play" type="application/json"> 只有 view/ad 令牌，
+// 要先用这套令牌 POST 一次 /app/v1/play/<code>/beat 签到，再带 ad 参数重取页面才会给 hls/mp4。
+function parseSoPlay(html) {
+  const m = String(html || '').match(/<script[^>]*id=["']so-play["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!m) return null;
+  try {
+    const j = JSON.parse(m[1]);
+    if (j && j.data) return j.data;
+    return j || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveEmbedOrigin(embedUrl) {
+  const ref = SITE + '/';
+  const header = { 'User-Agent': UA, Referer: ref };
+  const fail = { parse: 1, url: embedUrl, header };
+  const code = (embedUrl.match(/\/e\/([A-Za-z0-9]+)/) || [])[1];
+  if (!code) return fail;
+  const origin = 'https://' + new URL(embedUrl).hostname;
+
+  const html = String(await request(embedUrl, ref));
+  let data = parseSoPlay(html);
+  if (!data || data.error) return fail;
+
+  let playUrl = data.hls || data.mp4 || '';
+
+  if (!playUrl && data.view) {
+    try {
+      await axios.post(
+        `${origin}/app/v1/play/${code}/beat`,
+        {
+          session: Math.random().toString(36).slice(2) + Date.now().toString(36),
+          watched_sec: 0,
+          adblock: false,
+          ref,
+          pos: 0,
+          len: 0,
+          view: data.view,
+        },
+        {
+          headers: { 'User-Agent': UA, Referer: embedUrl, 'Content-Type': 'application/json' },
+          timeout: 15000,
+          validateStatus: () => true,
+        }
+      );
+    } catch {}
+
+    const qs = new URLSearchParams();
+    qs.set('ref', ref);
+    if (data.ad) qs.set('ad', data.ad);
+    if (data.rn) qs.set('rn', data.rn);
+    if (data.fb) qs.set('fb', data.fb);
+    if (data.view) qs.set('view', data.view);
+
+    const html2 = String(await request(`${embedUrl}?${qs.toString()}`, ref));
+    const d2 = parseSoPlay(html2);
+    if (d2 && !d2.error) {
+      const url2 = d2.hls || d2.mp4 || '';
+      if (url2) playUrl = url2;
+    }
+  }
+
+  if (!playUrl) return fail;
+  if (!playUrl.startsWith('http')) playUrl = new URL(playUrl, embedUrl).toString();
+  return { parse: 0, url: playUrl, header };
+}
+
+// ---- lplaygo.com (LU) ----
+async function resolveLplaygo(embedUrl) {
+  const ref = SITE + '/';
+  const header = { 'User-Agent': UA, Referer: ref };
+  const fail = { parse: 1, url: embedUrl, header };
+
+  const html = String(await request(embedUrl, ref));
+  const scripts = unpackAllScripts(html);
+  for (const unpacked of scripts) {
+    let playUrl = extractStreamUrl(unpacked);
+    if (!playUrl) continue;
+    if (!playUrl.startsWith('http')) playUrl = new URL(playUrl, embedUrl).toString();
+    playUrl = await pickBestM3u8(playUrl, embedUrl);
+    return { parse: 0, url: playUrl, header };
+  }
+  return fail;
+}
+
+// ---- vsembed.com (VS) ----
+async function resolveVsembed(embedUrl) {
+  const ref = SITE + '/';
+  const header = { 'User-Agent': UA, Referer: ref };
+  const fail = { parse: 1, url: embedUrl, header };
+  const slug = (embedUrl.match(/vsembed\.com\/([A-Za-z0-9]+)/) || [])[1];
+  if (!slug) return fail;
+
+  for (const q of ['ld=1', 'ld=1&h=1']) {
+    try {
+      const resp = await axios.get(`https://vsembed.com/api/stream?s=${encodeURIComponent(slug)}&${q}`, {
+        headers: { 'User-Agent': UA, Referer: embedUrl, Accept: 'application/json' },
+        timeout: 15000,
+        validateStatus: () => true,
+      });
+      const d = resp.data?.data || {};
+      const playUrl = d.hls || d.direct || '';
+      if (playUrl) {
+        return { parse: 0, url: playUrl, header };
+      }
+    } catch {}
+  }
+  return fail;
 }
 
 async function init(_inReq, _outResp) {
@@ -241,7 +385,12 @@ async function play(inReq, _outResp) {
     return { parse: 0, url: '', header: { 'User-Agent': UA, Referer: SITE + '/' } };
   }
 
-  if (/streamtape\.com/i.test(url)) {
+  let host = '';
+  try {
+    host = new URL(url).hostname.replace(/^www\./, '');
+  } catch {}
+
+  if (host.includes('streamtape.com')) {
     const st = await resolveStreamtape(url);
     return {
       ...st,
@@ -249,23 +398,25 @@ async function play(inReq, _outResp) {
     };
   }
 
-  const html = String(await request(url, url));
-  const match = html.match(PACKED_EVAL_RE);
-  let playUrl = match ? extractStreamUrl(unpackPacker(match[0])) : '';
-  if (!playUrl) {
-    return { parse: 1, url, header: { 'User-Agent': UA, Referer: url } };
-  }
+  if (host.includes('embedorigin.cc')) return resolveEmbedOrigin(url);
+  if (host.includes('lplaygo.com')) return resolveLplaygo(url);
+  if (host.includes('vsembed.com')) return resolveVsembed(url);
 
-  if (!playUrl.startsWith('http')) {
-    playUrl = `https://${new URL(url).hostname}${playUrl}`;
-  }
-  playUrl = await pickBestM3u8(playUrl, url);
+  // 其它站点：通用页面解包兜底
+  const ref = SITE + '/';
+  const header = { 'User-Agent': UA, Referer: ref };
+  try {
+    const html = String(await request(url, ref));
+    for (const unpacked of unpackAllScripts(html)) {
+      let playUrl = extractStreamUrl(unpacked);
+      if (!playUrl) continue;
+      if (!playUrl.startsWith('http')) playUrl = new URL(playUrl, url).toString();
+      playUrl = await pickBestM3u8(playUrl, url);
+      return { parse: 0, url: playUrl, header };
+    }
+  } catch {}
 
-  return {
-    parse: 0,
-    url: playUrl,
-    header: { 'User-Agent': UA, Referer: url },
-  };
+  return { parse: 1, url, header: { 'User-Agent': UA, Referer: url } };
 }
 
 async function search(inReq, _outResp) {
