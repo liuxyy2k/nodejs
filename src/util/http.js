@@ -3,12 +3,11 @@ import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import https from 'https';
-import { fileURLToPath } from 'url';
 import axios from 'axios';
 import { CookieJar } from 'tough-cookie';
 
-// 原版路径由 oy() 决定，这里改为当前目录
-const COOKIE_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cookies.json');
+// 与数据库共用手机端提供的存储目录，兼容 CommonJS 单文件包。
+const COOKIE_FILE = path.join(process.env.NODE_PATH || '.', 'cookies.json');
 
 let jar;
 try {
