@@ -1,11 +1,10 @@
-import { load } from 'cheerio';
-import req from '../../util/req.js';
+import client from '../../util/http.js';
+import * as cheerio from 'cheerio';
 
 // ==================== 常量 ====================
 
-// 【推断】原变量 Yc 未包含在代码片段中
 const USER_AGENT =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/604.1.14 (KHTML, like Gecko)';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0';
 
 const DEFAULT_SITE = 'https://missav.live';
 const SITE_DB_KEY = '/missavSite';
@@ -24,46 +23,109 @@ let preferredCdn = CDN_HOSTS[0];
 let preferredCdnAt = 0;
 const masterCache = new Map();
 
-// ==================== 补全的依赖（原代码未提供实现） ====================
+// ==================== 播放列表请求与解析 ====================
 
-// 【推断】原函数 Ch：带重试和超时的文本请求
-async function requestText(url, headers, { attempts = 1, timeout = 6000 } = {}) {
-  let lastError;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      const res = await req.get(url, {
-        headers: { 'User-Agent': USER_AGENT, ...headers },
-        timeout,
-        responseType: 'text',
-        validateStatus: () => true,
-      });
-      return { status: res.status, text: String(res.data || '') };
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError;
+const MAX_BODY = 8 * 1024 * 1024;
+const RETRY_DELAYS = [0, 400, 1200];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function upstreamError(url, status, body) {
+  let host = '';
+  try { host = new URL(url).host; } catch {}
+  const blocked = /just a moment|cf-browser-verification|cf_chl|attention required|enable javascript and cookies/i.test(body || '');
+  const err = new Error(`upstream ${status}${blocked ? ' (Cloudflare/WAF 质询页，非浏览器 TLS 指纹被拒)' : ''} ${host}`);
+  err.status = 502;
+  err.upstreamStatus = status;
+  return err;
 }
 
-// 【推断】原函数 M5：从 master playlist 中选出最高画质
+// 原函数 Ch
+async function requestText(url, extra = {}, options = {}) {
+  const referer = extra.Referer || extra.referer || '';
+  const headers = {
+    'User-Agent': USER_AGENT,
+    'Accept-Encoding': 'identity',
+    'Sec-Fetch-Dest': null,
+    'Sec-Fetch-Mode': null,
+    'Sec-Fetch-Site': null,
+    'Sec-Fetch-User': null,
+  };
+  if (referer) headers.Referer = referer;
+
+  const attempts = Math.min(4, Math.max(1, Number(options.attempts) || 4));
+  const timeout = Math.max(1000, Number(options.timeout) || 20000);
+  let lastError = null;
+
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0 && RETRY_DELAYS[i - 1]) await sleep(RETRY_DELAYS[i - 1]);
+    try {
+      const res = await client.get(url, {
+        headers,
+        timeout,
+        maxContentLength: MAX_BODY + 1,
+        maxBodyLength: MAX_BODY + 1,
+        validateStatus: () => true,
+      });
+      let text = res.data;
+      if (Buffer.isBuffer(text)) text = text.toString('utf8');
+      else if (typeof text !== 'string') text = JSON.stringify(text ?? '');
+
+      if (res.status >= 400 && [403, 429, 502, 503, 504].includes(res.status)) {
+        lastError = upstreamError(url, res.status, text);
+        if (i < attempts - 1) continue;
+      }
+      return { status: res.status, text };
+    } catch (err) {
+      lastError = err;
+      if (i >= attempts - 1) break;
+    }
+  }
+  throw lastError || new Error(`upstream fetch failed: ${url}`);
+}
+
+// 原函数 M5
 function pickBestVariant(text, baseUrl) {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const variants = [];
+  if (!text || typeof text !== 'string' || !text.includes('#EXT-X-STREAM-INF')) return null;
+
+  const lines = text.split(/\r?\n/);
+  let best = null;
 
   for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
-    const uri = lines[i + 1];
-    if (!uri || uri.startsWith('#')) continue;
+    const tag = /^#EXT-X-STREAM-INF:(.*)$/i.exec(lines[i].trim());
+    if (!tag) continue;
 
-    variants.push({
-      url: new URL(uri, baseUrl).href,
-      height: Number(lines[i].match(/RESOLUTION=\d+x(\d+)/)?.[1] || 0),
-      bandwidth: Number(lines[i].match(/[:,]BANDWIDTH=(\d+)/)?.[1] || 0),
-    });
+    let uri = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j].trim();
+      if (!line) continue;
+      if (!line.startsWith('#')) uri = line;
+      break;
+    }
+    if (!uri) continue;
+
+    let url;
+    try { url = new URL(uri, baseUrl); } catch { continue; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+
+    const size = /RESOLUTION=(\d+)x(\d+)/i.exec(tag[1]);
+    const rate = /(?:AVERAGE-)?BANDWIDTH=(\d+)/i.exec(tag[1]);
+    const item = {
+      url: url.href,
+      width: size ? Number(size[1]) : 0,
+      height: size ? Number(size[2]) : 0,
+      bandwidth: rate ? Number(rate[1]) : 0,
+    };
+
+    if (
+      !best ||
+      item.height > best.height ||
+      (item.height === best.height && item.width > best.width) ||
+      (item.height === best.height && item.width === best.width && item.bandwidth > best.bandwidth)
+    ) {
+      best = item;
+    }
   }
-
-  variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
-  return variants[0] || null;
+  return best;
 }
 
 // ==================== 配置与请求 ====================
@@ -99,7 +161,7 @@ async function buildHeaders(db) {
 
 async function fetchPage(url, db, extraHeaders = {}) {
   const headers = await buildHeaders(db);
-  const res = await req.get(url, { headers: { ...headers, ...extraHeaders } });
+  const res = await client.get(url, { headers: { ...headers, ...extraHeaders } });
   return res.data;
 }
 
@@ -198,7 +260,7 @@ async function resolveStream(videoId, referer) {
 // ==================== 页面解析 ====================
 
 function parseList(html, page) {
-  const $ = load(html);
+  const $ = cheerio.load(html);
   const list = [];
 
   $('.thumbnail').each((_, el) => {
@@ -219,8 +281,8 @@ function parseList(html, page) {
 
 // ==================== 路由处理 ====================
 
-async function home(inReq) {
-  const db = inReq.server.db;
+async function home(req) {
+  const db = req.server.db;
   siteUrl = await getSiteUrl(db);
 
   const classes = [
@@ -283,10 +345,10 @@ async function home(inReq) {
   return { class: classes, filters };
 }
 
-async function category(inReq) {
-  let path = inReq.body.id;
-  const page = inReq.body.page || 1;
-  const filters = inReq.body.filters || {};
+async function category(req) {
+  let path = req.body.id;
+  const page = req.body.page || 1;
+  const filters = req.body.filters || {};
 
   if (filters.actor && filters.actor !== 'all') {
     path = `dm74/cn/actresses/${encodeURIComponent(filters.actor)}`;
@@ -299,13 +361,13 @@ async function category(inReq) {
   }
   path += `${path.includes('?') ? '&' : '?'}page=${page}`;
 
-  const html = await fetchPage(`${siteUrl}/${path}`, inReq.server.db);
+  const html = await fetchPage(`${siteUrl}/${path}`, req.server.db);
   return parseList(html, page);
 }
 
-async function detail(inReq) {
-  const url = inReq.body.id;
-  const html = await fetchPage(url, inReq.server.db);
+async function detail(req) {
+  const url = req.body.id;
+  const html = await fetchPage(url, req.server.db);
   const match = html.match(/surrit\.com\\\/(.+?)\\\/seek\\\/_0\.jpg/);
   const plays = [];
 
@@ -332,16 +394,16 @@ async function detail(inReq) {
   };
 }
 
-async function play(inReq) {
-  const url = inReq.body.id;
-  siteUrl = await getSiteUrl(inReq.server.db);
+async function play(req) {
+  const url = req.body.id;
+  siteUrl = await getSiteUrl(req.server.db);
   return { url, header: { 'User-Agent': USER_AGENT, Referer: siteUrl } };
 }
 
-async function search(inReq) {
-  const page = inReq.body.page || 1;
-  const keyword = encodeURIComponent(inReq.body.wd);
-  const html = await fetchPage(`${siteUrl}/cn/search/${keyword}?page=${page}`, inReq.server.db);
+async function search(req) {
+  const page = req.body.page || 1;
+  const keyword = encodeURIComponent(req.body.wd);
+  const html = await fetchPage(`${siteUrl}/cn/search/${keyword}?page=${page}`, req.server.db);
   return parseList(html, page);
 }
 
