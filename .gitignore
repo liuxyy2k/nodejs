@@ -1,6 +1,7 @@
 generated
 node_modules
 *.db.json
+/cookies.json
 meta.*.json
 dist/index.js.md5
 dist/index.js

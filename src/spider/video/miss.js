@@ -585,7 +585,7 @@ async function play(inReq) {
 
   return {
     parse: 0,
-    url,
+    url: target.url,
     header: playHeader(target.referer),
   };
 }
