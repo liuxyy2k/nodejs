@@ -1,5 +1,5 @@
 import client from '../../util/http.js';
-import * as cheerio from 'cheerio';
+import { load } from 'cheerio';
 
 // ==================== 常量 ====================
 
@@ -260,7 +260,7 @@ async function resolveStream(videoId, referer) {
 // ==================== 页面解析 ====================
 
 function parseList(html, page) {
-  const $ = cheerio.load(html);
+  const $ = load(html);
   const list = [];
 
   $('.thumbnail').each((_, el) => {
