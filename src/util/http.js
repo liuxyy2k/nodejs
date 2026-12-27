@@ -1,9 +1,9 @@
 // 对应原代码中的 ae（定制 axios 实例）和 kt（持久化 Cookie）
-import fs from 'node:fs';
-import path from 'node:path';
-import http from 'node:http';
-import https from 'node:https';
-import { fileURLToPath } from 'node:url';
+import fs from 'fs';
+import path from 'path';
+import http from 'http';
+import https from 'https';
+import { fileURLToPath } from 'url';
 import axios from 'axios';
 import { CookieJar } from 'tough-cookie';
 
